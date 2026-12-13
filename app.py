@@ -1,5 +1,6 @@
 import html
 import json
+import math
 import re
 import time
 from datetime import date
@@ -145,9 +146,36 @@ SVG_TRANSFORM_PATTERN = re.compile(
     r"(?:\s+(?:matrix|translate|scale|rotate|skewX|skewY)"
     r"\([-+0-9.eE,\s]+\))*\Z"
 )
-SIMPLE_MATH_EQUATION_PATTERN = re.compile(
-    r"\s*(\d{1,3})\s*([+-])\s*(\d{1,3})\s*=\s*(?:\?+|_+|\.{2,}|□)\s*"
-)
+NUMBER_WORD_VALUES = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+}
 
 
 def sanitize_personal_information(text):
@@ -388,14 +416,14 @@ SUBJECT_DIAGRAM_KINDS = {
     "Reading & Comprehension": {"clue_words"},
     "Grammar & Writing": {"sentence_parts"},
     "Spelling, Phonics & Vocabulary": {"word_helper"},
-    "Science": {"cause_effect"},
-    "Social Studies": {"timeline"},
+    "Science": {"cause_effect", "cycle"},
+    "Social Studies": {"timeline", "map_path"},
 }
 DIAGRAM_CATEGORIES = {
     "equation": {"number", "operator", "unknown"},
     "number_line": {"number", "jump", "unknown"},
     "clue_words": {"clue", "detail"},
-    "sentence_parts": {"noun", "verb", "adjective", "other"},
+    "sentence_parts": {"noun", "verb", "adjective", "punctuation", "other"},
     "word_helper": {
         "letter",
         "vowel",
@@ -407,16 +435,67 @@ DIAGRAM_CATEGORIES = {
         "example",
     },
     "cause_effect": {"cause", "effect", "test"},
+    "cycle": {"stage"},
     "timeline": {"event"},
+    "map_path": {"place", "direction", "event"},
 }
+VISUAL_DATA_KINDS = {
+    "Math": {"equation", "number_line"},
+    "Reading & Comprehension": {"clue_words"},
+    "Grammar & Writing": {"sentence_parts"},
+    "Spelling, Phonics & Vocabulary": {"word_helper"},
+    "Science": {"cause_effect", "cycle"},
+    "Social Studies": {"timeline", "map_path"},
+}
+VISUAL_DATA_CATEGORIES = {
+    **DIAGRAM_CATEGORIES,
+    "cycle": {"stage"},
+    "map_path": {"place", "direction", "event"},
+}
+PICTURE_CLUE_WORDS = (
+    "butterfly",
+    "caterpillar",
+    "rabbit",
+    "bridge",
+    "flower",
+    "apple",
+    "house",
+    "plant",
+    "water",
+    "bunny",
+    "turtle",
+    "school",
+    "book",
+    "boat",
+    "bird",
+    "fish",
+    "frog",
+    "tree",
+    "seed",
+    "moon",
+    "star",
+    "sun",
+    "rain",
+    "hat",
+    "map",
+    "cat",
+    "dog",
+    "bug",
+    "bee",
+    "ball",
+    "egg",
+    "ship",
+    "said",
+    "say",
+)
 
 SUBJECT_GUIDANCE = {
     "Math": (
-        "Teach the math concept with a visual equation or number line. "
-        "Use the existing math practice mix: Question 1 is a direct number "
-        "equation, Question 2 is a number-word equation, and Question 3 is "
-        "one short themed math question. Make all five worksheet problems "
-        "match the exact source skill, difficulty, and task format."
+        "Teach the exact math skill shown in the source. Keep the same "
+        "operation or relationship, operand size, and number range in every "
+        "practice question and worksheet problem. Use a number line or place "
+        "value blocks for place-value changes, and never switch to unrelated "
+        "single-digit arithmetic."
     ),
     "Reading & Comprehension": (
         "Help the child find evidence in the provided passage or question. "
@@ -855,16 +934,16 @@ def demo_spelling_data_for_grade(grade):
                 ],
             },
             "questions": [
-                {"format": "concept", "question": "Which letter fills c_t to make a pet?", "options": ["a", "e", "i", "o"], "correct_index": 0, "hint": "Say the short word slowly."},
-                {"format": "concept", "question": "Which sound starts the word cat?", "options": ["/k/", "/ă/", "/t/", "/m/"], "correct_index": 0, "hint": "Listen to the very first sound."},
-                {"format": "concept", "question": "Which one is a sight word?", "options": ["said", "sand", "sad", "sat"], "correct_index": 0, "hint": "Look for a word you may know by sight."},
+                {"format": "concept", "question": "Which vowel fills c_t to make a pet?", "options": ["a", "e", "i", "o"], "correct_index": 0, "hint": "Say the short word slowly."},
+                {"format": "concept", "question": "Which vowel fills h_t to make something you wear?", "options": ["a", "e", "i", "o"], "correct_index": 0, "hint": "Listen for the short vowel in hat."},
+                {"format": "concept", "question": "Which vowel fills m_p to name a drawing of places?", "options": ["a", "e", "i", "o"], "correct_index": 0, "hint": "Say map slowly and listen for its middle sound."},
             ],
             "worksheet_problems": [
-                {"format": "concept", "question": "Fill the missing letter: c_t", "answer": "a"},
-                {"format": "concept", "question": "Fill the missing letter: d_g", "answer": "o"},
-                {"format": "concept", "question": "Unscramble these letters to name a pet: tac", "answer": "cat"},
-                {"format": "concept", "question": "Put these words in ABC order: dog, cat, bat", "answer": "bat, cat, dog"},
-                {"format": "concept", "question": "Circle the sight word: sand, said, sad", "answer": "said"},
+                {"format": "concept", "question": "Fill the missing short-a vowel: c_t", "answer": "a"},
+                {"format": "concept", "question": "Fill the missing short-a vowel: h_t", "answer": "a"},
+                {"format": "concept", "question": "Fill the missing short-a vowel: m_p", "answer": "a"},
+                {"format": "concept", "question": "Fill the missing short-a vowel: b_g", "answer": "a"},
+                {"format": "concept", "question": "Fill the missing short-a vowel: f_n", "answer": "a"},
             ],
             "home_activity": "",
         }
@@ -881,15 +960,15 @@ def demo_spelling_data_for_grade(grade):
             },
             "questions": [
                 {"format": "concept", "question": "Which letter pair starts ship?", "options": ["sh", "ch", "th", "wh"], "correct_index": 0, "hint": "Say the first sound part aloud."},
-                {"format": "concept", "question": "Which vowel completes sh_p?", "options": ["a", "e", "i", "o"], "correct_index": 2, "hint": "Listen for the short vowel sound."},
-                {"format": "concept", "question": "Unscramble pshi to make a word.", "options": ["ship", "shop", "fish", "push"], "correct_index": 0, "hint": "Try the sh blend at the start."},
+                {"format": "concept", "question": "Which word begins with the sh sound?", "options": ["ship", "chip", "thin", "whip"], "correct_index": 0, "hint": "Listen for the two letters that make one sound."},
+                {"format": "concept", "question": "Which pair fills __ut to make the word shut?", "options": ["sh", "ch", "wh", "th"], "correct_index": 0, "hint": "Say the first sound in shut."},
             ],
             "worksheet_problems": [
                 {"format": "concept", "question": "Add the missing blend: __ip", "answer": "sh"},
-                {"format": "concept", "question": "Add the missing vowel: sh_p", "answer": "i"},
-                {"format": "concept", "question": "Unscramble: hsif", "answer": "fish"},
-                {"format": "concept", "question": "How many syllables are in ship?", "answer": "One"},
-                {"format": "concept", "question": "Put these words in ABC order: shop, ship, shut", "answer": "ship, shop, shut"},
+                {"format": "concept", "question": "Add the missing sh sound: __op", "answer": "sh"},
+                {"format": "concept", "question": "Add the missing sh sound: __ut", "answer": "sh"},
+                {"format": "concept", "question": "Add the missing sh sound: __ell", "answer": "sh"},
+                {"format": "concept", "question": "Add the missing sh sound: __ed", "answer": "sh"},
             ],
             "home_activity": "",
         }
@@ -944,20 +1023,25 @@ def build_lesson_prompt(
     guidance = subject_guidance_for_selection(selected_subject)
     if selected_subject == "Math":
         math_rules = (
-            "For Math, the 3 question formats must be equation, number_words, "
-            "themed in that order. All five worksheet items must instead use "
-            "the exact format extracted into homework_analysis.format."
+            "If the detected subject is Math, keep all three practice "
+            "questions and five worksheet problems on the exact source skill, "
+            "operation, and number range. Use one consistent question format "
+            "that matches the source: equation, number_words, themed, or "
+            "concept. A place-value task such as 10 more/less than a "
+            "three-digit number must stay on that relationship and keep "
+            "three-digit base numbers in every item."
         )
     elif selected_subject == "Auto-Detect":
         math_rules = (
-            "If the detected subject is Math, use the Math interactive-question "
-            "formats described above and match all worksheet items to "
-            "homework_analysis.format. For other subjects, use format concept "
-            "for all three interactive questions."
+            "If the detected subject is Math, apply the exact-skill and "
+            "number-range rules above. For other subjects, use the exact "
+            "source task format and keep the same narrow topic, skill, and "
+            "difficulty in all practice and worksheet items."
         )
     else:
         math_rules = (
-            "Use format concept for all three interactive questions."
+            "For non-math subjects, use the exact source task format for all "
+            "three interactive questions and all five worksheet problems."
         )
 
     return f"""
@@ -968,12 +1052,17 @@ Requested subject: {selected_subject}
 Homework problem or passage: {homework_details}
 
 First inspect the supplied homework text and/or uploaded image. Extract the
-specific core skill, the observed difficulty level, and the original task
-format into `homework_analysis`. Describe the narrow skill rather than only
-the broad subject, describe difficulty using concrete grade-relative details,
-and describe the task format as it appears (for example: direct equation,
-number-word equation, short word problem, fill-in-the-blank, unscramble, or
-short response). Do not infer hidden or unreadable details.
+specific topic, core skill, observed difficulty level, and original task
+format into `homework_analysis`. Describe the narrow topic and skill rather
+than only the broad subject. Describe difficulty with concrete grade-relative
+details and describe the task format as it appears (for example: direct
+equation, number-word equation, short word problem, fill-in-the-blank,
+unscramble, or short response). For Math, explicitly name the operation or
+relationship, operand digit widths, and number range in `core_skill`. For
+literacy, name the exact target word, letter pattern, sound, grammar feature,
+or passage clue. For Science and Social Studies, name the exact phenomenon,
+organism, event, place, or sequence in `topic`.
+Do not infer hidden or unreadable details.
 
 Treat the uploaded image and homework text as private student work. If an
 image contains a child's full name, a teacher's name, or a school name,
@@ -991,11 +1080,18 @@ and appropriate for the child's grade. Do not use adult or AI jargon.
 Do not reveal the final answer at the beginning; guide the child to reason it out.
 
 Create exactly 3 interactive multiple-choice questions and exactly 5 fresh
-printable worksheet problems that practice the exact core skill, difficulty,
-and task format extracted from the source. Keep all five problems at the same
-challenge level. Do not copy the source problem verbatim or add unrelated
-generic filler. Tailor wording and suitable examples to the child's grade and
-interest without changing the assessed skill. Provide an accurate Parent
+printable worksheet problems that practice the exact topic, core skill,
+difficulty, operation, and number range extracted from the source. For each
+question and worksheet problem, copy `topic`, `core_skill` as `skill`, and
+`difficulty_level` exactly from `homework_analysis`; do not paraphrase or
+broaden them. Keep all eight items on the same task format and challenge
+level. For place-value tasks, every item
+must use the same more/less relationship and three-digit base-number range;
+never substitute single-digit equations. For literacy, keep the same target
+word or phonics/grammar/reading feature in every item. Do not copy the source
+problem verbatim or add unrelated generic filler. Tailor wording and suitable
+examples to the child's grade and interest without changing the assessed
+skill. Provide an accurate Parent
 Answer Key; independently check each answer against its problem. Also create
 a `parent_cheat_sheet` tailored to the extracted skill and grade, with a brief
 `how_schools_teach_this` explanation and 2–4 specific
@@ -1019,48 +1115,43 @@ and must not reveal the correct choice.
 Connect to the child's interest only when it fits the lesson.
 {math_rules}
 For Math worksheet problems, use the same task format identified in
-homework_analysis.format for all five problems; do not force the mixed-format
-practice-question pattern onto the printable worksheet.
+homework_analysis.format for all five problems. For the interactive questions,
+use `concept` for place-value changes, `number_words` for number-word
+equations, `equation` for numeric equations, and `themed` only for source
+word problems. Use one matching format for all three and never change the
+Math skill's operation, operand widths, or number range.
 For a non-math subject, every practice question and worksheet problem must
-belong to that subject, not arithmetic.
+belong to that subject and repeat the specific source topic and skill; never
+use unrelated examples from the same broad subject.
 
 Return a visual_diagram object with a short title, 2–8 items, and exactly
-these fields on each item: label, text, category. Also include a custom,
-colorful `illustration_svg` in the visual_diagram, one `illustration_svg` for
-each interactive question, and one for each printable problem. Each drawing
-must clearly teach that specific problem skill, subject, and the child's
-interest; vary the visuals rather than repeating generic decoration. Use
-bright, friendly colors and compact, clean workbook art made from a few simple
-shapes and short labels. Keep every SVG under 1,200 characters and never over
-8,000 characters; keep the full JSON response concise. Use
-recognizable art (such as grouped counters, a number line, fraction shapes,
-story clues, color-coded word tiles, science cause-and-effect, or a timeline).
-Use dark `#0F172A` text and outlines with pastel, high-contrast fills. Do not
-put the correct answer or option into an illustration; help the child reason
-without solving the problem for them.
-
-Every `illustration_svg` must be a complete inline SVG string with
-`viewBox="0 0 320 180"` and a visible background or colorful shapes. Keep each
-SVG compact and under 1,200 characters (never over 8,000). Use
-only these SVG elements: svg, title, desc,
-defs, linearGradient, radialGradient, stop, g, rect, circle, ellipse, line,
-polyline, polygon, path, text, and tspan. Allowed attributes are id, width,
-height, viewBox, preserveAspectRatio, x, y, x1, x2, y1, y2, cx, cy, r, rx, ry,
-d, points, transform, gradientTransform, gradientUnits, offset, stop-color,
-stop-opacity, fill, fill-opacity, fill-rule, stroke, stroke-width, stroke-opacity,
-stroke-dasharray, stroke-linecap, stroke-linejoin, opacity, font-size,
-font-weight, font-family, text-anchor, and dominant-baseline. Use explicit
-SVG attributes and hex colors; do not use style attributes, scripts, animation,
-foreignObject, embedded images, event handlers, or external URLs. SVG text must be short,
-grade-appropriate, and contain no child's name, teacher, school, or other
-private details. Return SVG as a JSON string with quotes escaped correctly.
+these fields on each item: label, text, category. The app creates colorful,
+question-specific SVG art in Python from the validated topic and problem data;
+do not include SVG in the JSON. Do not put an answer or correct option into
+diagram item text.
+For each practice question and worksheet problem, also return a concise
+`visual_data` object with `kind`, `picture_clue`, and 2–5 `items` containing
+only `label`, `text`, and `category`. Use the exact words, numbers, places,
+events, or stages from that item and the source homework; never invent visual
+details. The app validates this data and draws the SVG in Python. `picture_clue`
+must be a short source-grounded concrete noun for Kindergarten/1st Grade
+Reading and Spelling/Phonics when one is present; otherwise use an empty string.
+Keep Math visual data faithful to the exact operands or place-value relationship.
+Do not put a correct choice, completed spelling, or final answer into visual
+text. For a missing-letter task, keep the blank visible and let the picture act
+only as a clue.
+Use `cycle` with `stage` items for life-cycle lessons, `map_path` with `place`,
+`direction`, or `event` items for map tasks, and `timeline` with `event` items
+for Social Studies sequences. Use `sentence_parts` categories noun, verb,
+adjective, punctuation, or other for Grammar. Keep labels and text short and
+plain; do not include SVG markup.
 Use the required diagram kind and category names:
 - Math equation: categories number, operator, or unknown. Math number_line: categories number, jump, or unknown.
 - Reading & Comprehension: kind clue_words; categories clue or detail.
-- Grammar & Writing: kind sentence_parts; categories noun, verb, adjective, or other.
+- Grammar & Writing: kind sentence_parts; categories noun, verb, adjective, punctuation, or other.
 - Spelling, Phonics & Vocabulary: kind word_helper; categories letter, vowel, consonant, blend, syllable, word, meaning, or example. Use letter tiles/sound boxes for spelling and phonics, or a Word → Meaning → Example sequence for vocabulary.
-- Science: kind cause_effect; categories cause, effect, or test.
-- Social Studies: kind timeline; category event.
+- Science: kind cause_effect with cause/effect/test categories, or cycle with stage categories.
+- Social Studies: kind timeline with event categories, or map_path with place/direction/event categories.
 Each item must contain short plain text, never HTML.
 Set home_activity to a short, safe adult-supervised household observation for
 Science; for other subjects use an empty string. Science activities must not
@@ -1073,6 +1164,7 @@ Return exactly 3 question objects and 5 worksheet objects.
   "subject": "Choose exactly one: Math; Reading & Comprehension; Grammar & Writing; Spelling, Phonics & Vocabulary; Science; Social Studies",
   "explanation": "A Markdown step-by-step explanation",
   "homework_analysis": {{
+    "topic": "The exact named topic from the source homework",
     "core_skill": "The specific skill shown in the source homework",
     "difficulty_level": "The observed, grade-relative challenge level",
     "format": "A concise description of the source task format"
@@ -1087,7 +1179,6 @@ Return exactly 3 question objects and 5 worksheet objects.
   "visual_diagram": {{
     "kind": "subject-appropriate kind",
     "title": "Short visual title",
-    "illustration_svg": "A complete, colorful inline SVG string for this exact lesson",
     "items": [
       {{"label": "Short label", "text": "Short safe text", "category": "allowed category"}},
       {{"label": "Short label", "text": "Short safe text", "category": "allowed category"}}
@@ -1098,50 +1189,66 @@ Return exactly 3 question objects and 5 worksheet objects.
   "questions": [
     {{
       "format": "<required format for Question 1>",
+      "topic": "<exact copy of homework_analysis.topic>",
+      "skill": "<exact copy of homework_analysis.core_skill>",
+      "difficulty_level": "<exact copy of homework_analysis.difficulty_level>",
       "question": "A short subject-specific question",
       "options": ["Choice A", "Choice B", "Choice C", "Choice D"],
       "correct_index": 0,
-      "illustration_svg": "A small colorful inline SVG that teaches this question",
       "hints": [
         {{"text": "Warm Hint 1 that rules out one wrong choice", "eliminate_option_index": 1}},
         {{"text": "A simpler, different Hint 2"}},
         {{"text": "A step-by-step Hint 3 that stops before the answer"}}
       ],
-      "another_way": "A distinct, grade-level alternate explanation"
+      "another_way": "A distinct, grade-level alternate explanation",
+      "visual_data": {{
+        "kind": "subject-appropriate kind",
+        "picture_clue": "A short source-grounded picture clue, or empty string",
+        "items": [
+          {{"label": "Short label", "text": "A source-grounded clue, not the answer", "category": "allowed category"}},
+          {{"label": "Short label", "text": "A source-grounded clue, not the answer", "category": "allowed category"}}
+        ]
+      }}
     }},
     {{
       "format": "<required format for Question 2>",
+      "topic": "<exact copy of homework_analysis.topic>",
+      "skill": "<exact copy of homework_analysis.core_skill>",
+      "difficulty_level": "<exact copy of homework_analysis.difficulty_level>",
       "question": "A short subject-specific question",
       "options": ["Choice A", "Choice B", "Choice C", "Choice D"],
       "correct_index": 0,
-      "illustration_svg": "A small colorful inline SVG that teaches this question",
       "hints": [
         {{"text": "Warm Hint 1 that rules out one wrong choice", "eliminate_option_index": 1}},
         {{"text": "A simpler, different Hint 2"}},
         {{"text": "A step-by-step Hint 3 that stops before the answer"}}
       ],
-      "another_way": "A distinct, grade-level alternate explanation"
+      "another_way": "A distinct, grade-level alternate explanation",
+      "visual_data": {{"kind": "subject-appropriate kind", "picture_clue": "A source-grounded clue or empty string", "items": [{{"label": "Short label", "text": "Exact item detail", "category": "allowed category"}}, {{"label": "Short label", "text": "Exact item detail", "category": "allowed category"}}]}}
     }},
     {{
       "format": "<required format for Question 3>",
+      "topic": "<exact copy of homework_analysis.topic>",
+      "skill": "<exact copy of homework_analysis.core_skill>",
+      "difficulty_level": "<exact copy of homework_analysis.difficulty_level>",
       "question": "A short subject-specific question",
       "options": ["Choice A", "Choice B", "Choice C", "Choice D"],
       "correct_index": 0,
-      "illustration_svg": "A small colorful inline SVG that teaches this question",
       "hints": [
         {{"text": "Warm Hint 1 that rules out one wrong choice", "eliminate_option_index": 1}},
         {{"text": "A simpler, different Hint 2"}},
         {{"text": "A step-by-step Hint 3 that stops before the answer"}}
       ],
-      "another_way": "A distinct, grade-level alternate explanation"
+      "another_way": "A distinct, grade-level alternate explanation",
+      "visual_data": {{"kind": "subject-appropriate kind", "picture_clue": "A source-grounded clue or empty string", "items": [{{"label": "Short label", "text": "Exact item detail", "category": "allowed category"}}, {{"label": "Short label", "text": "Exact item detail", "category": "allowed category"}}]}}
     }}
   ],
   "worksheet_problems": [
-    {{"format": "Exactly the same source format as homework_analysis.format", "question": "A fresh problem at the same skill and difficulty", "answer": "Verified parent answer", "illustration_svg": "A small colorful inline SVG for this problem"}},
-    {{"format": "Exactly the same source format as homework_analysis.format", "question": "A fresh problem at the same skill and difficulty", "answer": "Verified parent answer", "illustration_svg": "A small colorful inline SVG for this problem"}},
-    {{"format": "Exactly the same source format as homework_analysis.format", "question": "A fresh problem at the same skill and difficulty", "answer": "Verified parent answer", "illustration_svg": "A small colorful inline SVG for this problem"}},
-    {{"format": "Exactly the same source format as homework_analysis.format", "question": "A fresh problem at the same skill and difficulty", "answer": "Verified parent answer", "illustration_svg": "A small colorful inline SVG for this problem"}},
-    {{"format": "Exactly the same source format as homework_analysis.format", "question": "A fresh problem at the same skill and difficulty", "answer": "Verified parent answer", "illustration_svg": "A small colorful inline SVG for this problem"}}
+    {{"format": "Exactly the same source format as homework_analysis.format", "topic": "<exact homework_analysis.topic>", "skill": "<exact homework_analysis.core_skill>", "difficulty_level": "<exact homework_analysis.difficulty_level>", "question": "A fresh problem at the same skill and difficulty", "answer": "Verified parent answer", "visual_data": {{"kind": "subject-appropriate kind", "picture_clue": "A source-grounded clue or empty string", "items": [{{"label": "Short label", "text": "Exact item detail", "category": "allowed category"}}, {{"label": "Short label", "text": "Exact item detail", "category": "allowed category"}}]}}}},
+    {{"format": "Exactly the same source format as homework_analysis.format", "topic": "<exact homework_analysis.topic>", "skill": "<exact homework_analysis.core_skill>", "difficulty_level": "<exact homework_analysis.difficulty_level>", "question": "A fresh problem at the same skill and difficulty", "answer": "Verified parent answer", "visual_data": {{"kind": "subject-appropriate kind", "picture_clue": "A source-grounded clue or empty string", "items": [{{"label": "Short label", "text": "Exact item detail", "category": "allowed category"}}, {{"label": "Short label", "text": "Exact item detail", "category": "allowed category"}}]}}}},
+    {{"format": "Exactly the same source format as homework_analysis.format", "topic": "<exact homework_analysis.topic>", "skill": "<exact homework_analysis.core_skill>", "difficulty_level": "<exact homework_analysis.difficulty_level>", "question": "A fresh problem at the same skill and difficulty", "answer": "Verified parent answer", "visual_data": {{"kind": "subject-appropriate kind", "picture_clue": "A source-grounded clue or empty string", "items": [{{"label": "Short label", "text": "Exact item detail", "category": "allowed category"}}, {{"label": "Short label", "text": "Exact item detail", "category": "allowed category"}}]}}}},
+    {{"format": "Exactly the same source format as homework_analysis.format", "topic": "<exact homework_analysis.topic>", "skill": "<exact homework_analysis.core_skill>", "difficulty_level": "<exact homework_analysis.difficulty_level>", "question": "A fresh problem at the same skill and difficulty", "answer": "Verified parent answer", "visual_data": {{"kind": "subject-appropriate kind", "picture_clue": "A source-grounded clue or empty string", "items": [{{"label": "Short label", "text": "Exact item detail", "category": "allowed category"}}, {{"label": "Short label", "text": "Exact item detail", "category": "allowed category"}}]}}}},
+    {{"format": "Exactly the same source format as homework_analysis.format", "topic": "<exact homework_analysis.topic>", "skill": "<exact homework_analysis.core_skill>", "difficulty_level": "<exact homework_analysis.difficulty_level>", "question": "A fresh problem at the same skill and difficulty", "answer": "Verified parent answer", "visual_data": {{"kind": "subject-appropriate kind", "picture_clue": "A source-grounded clue or empty string", "items": [{{"label": "Short label", "text": "Exact item detail", "category": "allowed category"}}, {{"label": "Short label", "text": "Exact item detail", "category": "allowed category"}}]}}}}
   ]
 }}
 """
@@ -1324,7 +1431,13 @@ def generate_lesson(client, contents):
     raise fallback_errors[-1]
 
 
-def generate_parsed_lesson(client, contents, grade, requested_subject, interest):
+def generate_parsed_lesson(
+    client,
+    contents,
+    grade,
+    requested_subject,
+    homework_details="",
+):
     last_error = None
     for attempt in range(2):
         request_contents = contents
@@ -1334,7 +1447,11 @@ def generate_parsed_lesson(client, contents, grade, requested_subject, interest)
                 f"{contents[0]}\n\n"
                 "Retry: return one complete, valid JSON lesson. Include all required "
                 "fields, exactly four distinct choices per practice question, three "
-                "progressive hints, and a compact, safe inline SVG for every question."
+                "progressive hints, and exact copies of the analyzed topic, skill, "
+                "and difficulty level in every practice and worksheet item. Every "
+                "item must match the source topic, task format, and difficulty; "
+                "Math must also preserve the operation and number range. Do not "
+                "insert generic or off-topic filler."
             )
         response, model_used = generate_lesson(client, request_contents)
         if not isinstance(response.text, str) or not response.text.strip():
@@ -1345,7 +1462,7 @@ def generate_parsed_lesson(client, contents, grade, requested_subject, interest)
                 response.text,
                 grade,
                 requested_subject,
-                interest,
+                homework_details,
             )
         except ValueError as exc:
             last_error = exc
@@ -1357,77 +1474,7 @@ def generate_parsed_lesson(client, contents, grade, requested_subject, interest)
     ) from last_error
 
 
-def compact_practice_badge(subject, question_number):
-    subject_label = {
-        "Reading & Comprehension": "Reading",
-        "Grammar & Writing": "Writing",
-        "Spelling, Phonics & Vocabulary": "Phonics",
-        "Social Studies": "History",
-    }.get(subject, subject)
-    root = ET.Element(
-        "svg",
-        {
-            "viewBox": "0 0 320 180",
-            "width": "320",
-            "height": "180",
-        },
-    )
-    ET.SubElement(root, "title").text = f"{subject_label} practice badge"
-    ET.SubElement(
-        root,
-        "rect",
-        {
-            "x": "3",
-            "y": "3",
-            "width": "314",
-            "height": "174",
-            "rx": "24",
-            "fill": "#E0F2FE",
-            "stroke": "#0284C7",
-            "stroke-width": "4",
-        },
-    )
-    ET.SubElement(
-        root,
-        "circle",
-        {"cx": "58", "cy": "90", "r": "30", "fill": "#FDE68A"},
-    )
-    ET.SubElement(
-        root,
-        "path",
-        {
-            "d": "M58 67 L65 82 L82 84 L70 96 L73 113 L58 105 L43 113 L46 96 L34 84 L51 82 Z",
-            "fill": "#F97316",
-            "stroke": "#0F172A",
-            "stroke-width": "2",
-        },
-    )
-    ET.SubElement(
-        root,
-        "text",
-        {
-            "x": "102",
-            "y": "84",
-            "fill": "#0F172A",
-            "font-size": "24",
-            "font-weight": "bold",
-        },
-    ).text = subject_label
-    ET.SubElement(
-        root,
-        "text",
-        {
-            "x": "103",
-            "y": "117",
-            "fill": "#0F172A",
-            "font-size": "18",
-            "font-weight": "bold",
-        },
-    ).text = f"Practice {question_number}"
-    return sanitize_svg(ET.tostring(root, encoding="unicode"))
-
-
-def normalize_practice_question(question, question_number, subject):
+def normalize_practice_question(question, subject):
     options = question.get("options")
     correct_index = question.get("correct_index")
     if (
@@ -1548,87 +1595,770 @@ def normalize_practice_question(question, question_number, subject):
     ):
         question["another_way"] = another_way
 
-    illustration = question.get("illustration_svg")
-    try:
-        question["illustration_svg"] = sanitize_svg(illustration)
-    except ValueError:
-        question["illustration_svg"] = compact_practice_badge(
-            subject,
-            question_number,
+def number_words_to_int(words):
+    total = 0
+    current = 0
+    saw_number = False
+    for word in words:
+        if word == "and":
+            continue
+        if word in NUMBER_WORD_VALUES:
+            current += NUMBER_WORD_VALUES[word]
+            saw_number = True
+        elif word == "hundred":
+            current = max(current, 1) * 100
+            saw_number = True
+        elif word == "thousand":
+            total += max(current, 1) * 1000
+            current = 0
+            saw_number = True
+        else:
+            return None
+    value = total + current
+    return value if saw_number and value <= 9999 else None
+
+
+def extract_math_number_mentions(text):
+    tokens = list(re.finditer(r"\d+|[a-z]+", text.casefold()))
+    mentions = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index].group()
+        if token.isdigit():
+            value = int(token)
+            if value <= 9999:
+                mentions.append((value, tokens[index].start(), tokens[index].end()))
+            index += 1
+            continue
+        if token not in NUMBER_WORD_VALUES:
+            index += 1
+            continue
+
+        words = []
+        cursor = index
+        while cursor < len(tokens):
+            current = tokens[cursor].group()
+            if cursor > index and not re.fullmatch(
+                r"[\s-]+",
+                text[tokens[cursor - 1].end() : tokens[cursor].start()],
+            ):
+                break
+            if current in NUMBER_WORD_VALUES or current == "hundred" or current == "thousand":
+                words.append(current)
+                cursor += 1
+            elif (
+                current == "and"
+                and cursor + 1 < len(tokens)
+                and re.fullmatch(
+                    r"[\s-]+",
+                    text[tokens[cursor].end() : tokens[cursor + 1].start()],
+                )
+                and (
+                    tokens[cursor + 1].group() in NUMBER_WORD_VALUES
+                    or tokens[cursor + 1].group() in {"hundred", "thousand"}
+                )
+            ):
+                words.append(current)
+                cursor += 1
+            else:
+                break
+
+        value = number_words_to_int(words)
+        if value is not None:
+            mentions.append((value, tokens[index].start(), tokens[cursor - 1].end()))
+            index = cursor
+        else:
+            index += 1
+    return mentions
+
+
+def extract_math_operation_and_operands(text):
+    mentions = extract_math_number_mentions(text)
+    if len(mentions) < 2:
+        return None
+
+    if re.search(
+        r"\b(?:how many|how much)\s+(?:more|less|fewer)\b"
+        r"|\bdifference between\b",
+        text.casefold(),
+    ):
+        return "-", mentions[0][0], mentions[1][0]
+
+    comparative = re.search(
+        r"\b(more|greater|less|fewer)\s+than\b",
+        text.casefold(),
+    )
+    if comparative:
+        before = [mention for mention in mentions if mention[2] <= comparative.start()]
+        after = [mention for mention in mentions if mention[1] >= comparative.end()]
+        if before and after:
+            operator = "+" if comparative.group(1) in {"more", "greater"} else "-"
+            return operator, after[0][0], before[-1][0]
+
+    operator_patterns = (
+        (
+            re.compile(
+                r"\+|\bplus\b|\badd(?:ed|s|ition)?\b",
+                re.IGNORECASE,
+            ),
+            "+",
+        ),
+        (
+            re.compile(
+                r"−|(?<![A-Za-z])-(?![A-Za-z])|\bminus\b"
+                r"|\bsubtract(?:ed|s|ion)?\b|\btake(?:s|n)?\s+away\b"
+                r"|\bgave\b|\blost\b|\beaten\b|\bremoved\b|\bused\b"
+                r"|\bfewer\b|\bleft\b|\bless\b",
+                re.IGNORECASE,
+            ),
+            "-",
+        ),
+        (
+            re.compile(
+                r"×|\*|(?<![A-Za-z])x(?![A-Za-z])|\btimes\b"
+                r"|\bmultiplication\b|\bmultiply(?:ing|ied)?\b",
+                re.IGNORECASE,
+            ),
+            "*",
+        ),
+        (
+            re.compile(
+                r"÷|/|\bdivision\b|\bdivide(?:d|s)?\b|\bdivided by\b",
+                re.IGNORECASE,
+            ),
+            "/",
+        ),
+    )
+    for pattern, operator in operator_patterns:
+        for match in pattern.finditer(text):
+            left = [mention for mention in mentions if mention[2] <= match.start()]
+            right = [mention for mention in mentions if mention[1] >= match.end()]
+            if left and right:
+                return operator, left[-1][0], right[0][0]
+
+    normalized = text.casefold()
+    if re.search(
+        r"\b(?:minus|subtract|fewer|less|gave|lost|eat|eats|ate|eaten|"
+        r"removed|used|take away|left)\b",
+        normalized,
+    ):
+        operator = "-"
+    elif re.search(r"\b(?:times|multiply|multiplication)\b", normalized):
+        operator = "*"
+    elif re.search(r"\b(?:divide|division|divided)\b", normalized):
+        operator = "/"
+    elif re.search(
+        r"\b(?:plus|add|added|addition|sum|altogether|in all|total|more)\b",
+        normalized,
+    ):
+        operator = "+"
+    else:
+        return None
+
+    if re.search(r"\b(?:more|greater|fewer|less)\s+than\b", normalized):
+        return operator, mentions[1][0], mentions[0][0]
+    return operator, mentions[0][0], mentions[1][0]
+
+
+def topic_anchor_from_text(text):
+    stop_words = {
+        "about",
+        "a",
+        "an",
+        "and",
+        "as",
+        "at",
+        "basic",
+        "chapter",
+        "children",
+        "concept",
+        "by",
+        "for",
+        "from",
+        "grade",
+        "identify",
+        "in",
+        "introduction",
+        "lesson",
+        "of",
+        "on",
+        "parts",
+        "practice",
+        "question",
+        "simple",
+        "sentence",
+        "sentences",
+        "skill",
+        "speech",
+        "the",
+        "student",
+        "study",
+        "subject",
+        "to",
+        "topic",
+        "understanding",
+        "using",
+        "with",
+        "worksheet",
+        "math",
+        "science",
+        "reading",
+        "comprehension",
+        "grammar",
+        "writing",
+        "spelling",
+        "phonics",
+        "vocabulary",
+        "social",
+        "studies",
+        "word",
+        "words",
+    }
+    token = next(
+        (
+            token
+            for token in re.findall(r"[a-z0-9]+", text.casefold())
+            if len(token) > 2 and token not in stop_words
+        ),
+        "",
+    )
+    if token.endswith("ies") and len(token) > 4:
+        return token[:-3] + "y"
+    if token.endswith("s") and not token.endswith("ss") and len(token) > 3:
+        return token[:-1]
+    return token
+
+
+SCIENCE_SKILL_PATTERNS = (
+    ("life cycle", r"\blife[- ]cycles?\b|\blifecycle\b|\bstages?\b|\bmetamorphosis\b"),
+    ("cause and effect", r"\bcause\b|\beffect\b|\bbecause\b|\bresult(?:s|ed)?\b"),
+    ("habitat", r"\bhabitat\b|\becosystem\b|\blives?\b"),
+    ("food chain", r"\bfood[- ]chain\b|\bpredator\b|\bprey\b"),
+    ("experiment", r"\bexperiment\b|\btest\b|\bobserve\b|\bobservation\b"),
+    ("matter", r"\bsolid\b|\bliquid\b|\bgas\b|\bstates? of matter\b"),
+    ("plant parts", r"\bplant\b|\broot\b|\bstem\b|\bleaf\b|\bflower\b"),
+)
+SOCIAL_STUDIES_SKILL_PATTERNS = (
+    ("timeline", r"\btimeline\b|\bchronolog\w*\b|\bfirst\b|\bnext\b|\bbefore\b|\bafter\b"),
+    ("maps", r"\bmap\b|\bcompass\b|\bdirection\b|\blegend\b"),
+    ("community", r"\bcommunity\b|\bneighbor\b|\blocal\b"),
+    ("civics", r"\bgovernment\b|\bcitizen\b|\blaw\b|\brule\b"),
+    ("history", r"\bhistory\b|\bhistorical\b|\bpast\b|\bevent\b|\byear\b"),
+)
+
+
+def infer_homework_skill_profile(homework_details, homework_analysis, subject):
+    source = homework_details if isinstance(homework_details, str) else ""
+    core_skill = homework_analysis["core_skill"]
+    task_format = homework_analysis["format"]
+    topic = homework_analysis.get("topic", core_skill)
+    combined = f"{source} {topic} {core_skill} {task_format}".casefold()
+
+    if subject == "Math":
+        offset_match = re.search(
+            r"\b(10|100|ten|one hundred)\s*(?:more|greater|less|fewer)\b"
+            r"|\b(?:more|greater|less|fewer)\s+than\s+(10|100|ten|one hundred)\b",
+            combined,
+        )
+        if offset_match:
+            explicit_digits = re.search(
+                r"\b(1|2|3|4|5|6|7|8|9|one|two|three|four|five|six|seven|eight|nine)"
+                r"[- ]digit\b",
+                combined,
+            )
+            digit_names = {
+                "one": 1,
+                "two": 2,
+                "three": 3,
+                "four": 4,
+                "five": 5,
+                "six": 6,
+                "seven": 7,
+                "eight": 8,
+                "nine": 9,
+            }
+            digit_count = None
+            if explicit_digits:
+                digit_count = int(
+                    explicit_digits.group(1)
+                    if explicit_digits.group(1).isdigit()
+                    else digit_names[explicit_digits.group(1)]
+                )
+            else:
+                source_values = [
+                    int(value)
+                    for value in re.findall(r"\b\d{3,4}\b", combined)
+                ]
+                source_values.extend(
+                    value
+                    for value, _, _ in extract_math_number_mentions(combined)
+                    if value >= 100
+                )
+                if source_values:
+                    digit_count = max(len(str(value)) for value in source_values)
+
+            directions = set()
+            if re.search(r"\b(?:more|greater)\b", combined):
+                directions.add("more")
+            if re.search(r"\b(?:less|fewer)\b", combined):
+                directions.add("less")
+            offsets = {10, 100}
+            offset_text = next(
+                (group for group in offset_match.groups() if group),
+                "",
+            )
+            if offset_text in {"100", "one hundred"}:
+                offsets = {100}
+            return {
+                "kind": "place_value_offset",
+                "digit_count": digit_count,
+                "directions": directions or {"more", "less"},
+                "offsets": offsets,
+            }
+
+        math_patterns = (
+            ("fraction", r"\bfraction\b|\bnumerator\b|\bdenominator\b|\d+\s*/\s*\d+"),
+            ("decimal", r"\bdecimal\b|\bdecimal point\b|\d+\.\d+"),
+            ("geometry", r"\bgeometry\b|\bshape\b|\bangle\b|\barea\b|\bperimeter\b"),
+        )
+        special_math_signal = next(
+            (
+                (name, pattern)
+                for name, pattern in math_patterns
+                if re.search(pattern, combined)
+            ),
+            None,
+        )
+        if special_math_signal:
+            return {
+                "kind": "math_concept",
+                "signal": special_math_signal[1],
+                "digit_count": None,
+            }
+
+        source_problem = extract_math_operation_and_operands(source)
+        if source_problem is None:
+            source_problem = extract_math_operation_and_operands(core_skill)
+        if source_problem is not None:
+            operator, left, right = source_problem
+            return {
+                "kind": "arithmetic",
+                "operator": operator,
+                "operand_digits": (len(str(left)), len(str(right))),
+            }
+
+        if re.search(r"\b(?:addition|add|sum)\b", combined):
+            operator = "+"
+        elif re.search(r"\b(?:subtraction|subtract|difference)\b", combined):
+            operator = "-"
+        elif re.search(r"\b(?:multiplication|multiply|product)\b", combined):
+            operator = "*"
+        elif re.search(r"\b(?:division|divide|quotient)\b", combined):
+            operator = "/"
+        else:
+            math_patterns = (
+                ("fraction", r"\bfraction\b|\bnumerator\b|\bdenominator\b|\d+\s*/\s*\d+"),
+                ("place value", r"\bplace[- ]value\b|\bhundreds?\b|\btens?\b"),
+                ("comparison", r"\bcompare\b|\bgreater\b|\bless\b|\border\b"),
+                ("rounding", r"\bround(?:ing)?\b|\bnearest\b"),
+                ("measurement", r"\bmeasure(?:ment)?\b|\binch(?:es)?\b|\bcentimeter"),
+                ("area", r"\barea\b"),
+                ("perimeter", r"\bperimeter\b"),
+                ("time", r"\btime\b|\bclock\b|\bminute\b|\bhour\b"),
+                ("money", r"\bmoney\b|\bdollar\b|\bcent\b|\bprice\b"),
+                ("pattern", r"\bpattern\b|\bsequence\b"),
+                ("even or odd", r"\beven\b|\bodd\b"),
+            )
+            signal = next(
+                (
+                    (name, pattern)
+                    for name, pattern in math_patterns
+                    if re.search(pattern, combined)
+                ),
+                None,
+            )
+            if signal:
+                numbers = [
+                    int(value)
+                    for value in re.findall(r"\b\d{1,4}\b", source)
+                ]
+                digit_count = (
+                    max(len(str(value)) for value in numbers)
+                    if numbers
+                    else None
+                )
+                return {
+                    "kind": "math_concept",
+                    "signal": signal[1],
+                    "digit_count": digit_count,
+                }
+            return {"kind": "unclassified"}
+
+        digit_names = {
+            "one": 1,
+            "two": 2,
+            "three": 3,
+            "four": 4,
+            "five": 5,
+            "six": 6,
+            "seven": 7,
+            "eight": 8,
+            "nine": 9,
+        }
+        widths = re.findall(
+            r"\b(1|2|3|4|5|6|7|8|9|one|two|three|four|five|six|seven|eight|nine)"
+            r"[- ]digit\b",
+            combined,
+        )
+        if not widths:
+            values = [int(value) for value in re.findall(r"\b\d{1,4}\b", source)]
+            widths = [str(max((len(str(value)) for value in values), default=1))]
+        operand_digits = tuple(
+            int(width) if width.isdigit() else digit_names[width]
+            for width in widths[:2]
+        )
+        if len(operand_digits) == 1:
+            operand_digits *= 2
+        return {
+            "kind": "arithmetic",
+            "operator": operator,
+            "operand_digits": operand_digits,
+        }
+
+    if subject in {
+        "Reading & Comprehension",
+        "Grammar & Writing",
+        "Spelling, Phonics & Vocabulary",
+    }:
+        profile = infer_literacy_skill_profile(combined, source, core_skill)
+        profile["topic_anchor"] = (
+            topic_anchor_from_text(topic) or topic_anchor_from_text(core_skill)
+        )
+        return profile
+
+    pattern_set = {
+        "Science": SCIENCE_SKILL_PATTERNS,
+        "Social Studies": SOCIAL_STUDIES_SKILL_PATTERNS,
+    }.get(subject, ())
+    signals = [
+        (name, pattern)
+        for name, pattern in pattern_set
+        if re.search(pattern, combined)
+    ]
+    return {
+        "kind": "subject_specific",
+        "topic_anchor": (
+            topic_anchor_from_text(topic) or topic_anchor_from_text(core_skill)
+        ),
+        "signals": signals,
+    }
+
+
+def infer_literacy_skill_profile(combined, source, core_skill):
+    skill_patterns = (
+        ("main idea", r"\bmain idea\b|\bcentral idea\b"),
+        ("sequence", r"\bsequence\b|\bfirst\b|\bnext\b|\bbefore\b|\bafter\b|\border\b"),
+        ("cause and effect", r"\bcause\b|\beffect\b"),
+        ("text evidence", r"\bevidence\b|\btext detail\b|\bstory detail\b|\bdetail\b|\bclue\b"),
+        ("noun", r"\bnoun\b|\bnaming word\b"),
+        ("verb", r"\bverb\b|\baction word\b"),
+        ("adjective", r"\badjective\b|\bdescribing word\b"),
+        ("punctuation", r"\bpunctuation\b|\bperiod\b|\bquestion mark\b|\bend mark\b"),
+        ("sight word", r"\bsight word\b"),
+        ("silent e", r"\bsilent[- ]e\b|\bmagic e\b|\bfinal e\b|\bcvce\b"),
+        ("vowel team", r"\bvowel team\b|\bvowel pair\b"),
+        ("unscramble", r"\bunscrambl\w*\b|\brearrang\w* letters\b"),
+        ("synonym", r"\bsynonym\b|\bsame meaning\b"),
+        ("antonym", r"\bantonym\b|\bopposite meaning\b"),
+        ("homophone", r"\bhomophone\b|\bhomophones\b"),
+        ("prefix or suffix", r"\bprefix\b|\bsuffix\b|\broot word\b"),
+        ("rhyming", r"\brhyme\b|\brhyming\b"),
+        (
+            "missing letter",
+            r"\bmissing[- ]letter\b|\b(?:letter|letters)\s+(?:is|are)\s+missing\b"
+            r"|\bfill in (?:the )?blank\b|\bletter placement\b"
+            r"|\b(?:letter|letters)\s+(?:goes?|belongs?|fits?)\s+in\b"
+            r"|\bcomplete(?:s|d)?\s+(?:the )?word\b",
+        ),
+        ("alphabetical order", r"\babc order\b|\balphabetical order\b|\balphabet order\b"),
+        ("syllable", r"\bsyllable\b"),
+        ("vowel", r"\bvowel\b"),
+        ("consonant", r"\bconsonant\b"),
+        ("blend", r"\bblend\b|\bdigraph\b"),
+        ("phonics sound", r"\bphonics\b|\bsound\b"),
+        ("vocabulary meaning", r"\bvocabulary\b|\bdefinition\b|\bmeaning\b"),
+        ("character or setting", r"\bcharacter\b|\bsetting\b"),
+        ("context clue", r"\bcontext clue\b"),
+    )
+    signals = [
+        (name, pattern)
+        for name, pattern in skill_patterns
+        if re.search(pattern, combined)
+    ]
+    quoted_anchors = re.findall(r'["“]([^"”]+)["”]', source)
+    quoted_anchors.extend(re.findall(r"\b[A-Za-z]{1,}_+[A-Za-z]{1,}\b", source))
+    quoted_anchors = [
+        anchor.casefold().strip()
+        for anchor in quoted_anchors
+        if anchor.strip() and len(anchor.split()) <= 3
+    ]
+    core_terms = [
+        token.casefold()
+        for token in re.findall(r"[A-Za-z]{4,}", core_skill)
+        if token.casefold()
+        not in {
+            "with",
+            "from",
+            "that",
+            "this",
+            "using",
+            "skill",
+            "words",
+            "word",
+            "reading",
+            "writing",
+            "grade",
+            "level",
+        }
+    ]
+    if not signals and not quoted_anchors and not core_terms:
+        return {"kind": "literacy", "signals": [], "anchors": []}
+    return {
+        "kind": "literacy",
+        "signals": signals,
+        "anchors": quoted_anchors or (core_terms if not signals else []),
+    }
+
+
+def parse_place_value_prompt(text):
+    relation = re.search(
+        r"\b(10|100|ten|one hundred)\s*(more|greater|less|fewer)\s+than\b",
+        text.casefold(),
+    )
+    if relation is None:
+        return None
+    mentions = extract_math_number_mentions(text)
+    step = (
+        int(relation.group(1))
+        if relation.group(1).isdigit()
+        else number_words_to_int(re.findall(r"[a-z]+", relation.group(1)))
+    )
+    direction = (
+        "more" if relation.group(2) in {"more", "greater"} else "less"
+    )
+    bases = [value for value, _, _ in mentions if value >= 100 and value != step]
+    if not bases:
+        return None
+    return step, direction, bases[-1]
+
+
+def homework_question_matches_skill(text, subject, profile):
+    if subject == "Math":
+        if profile["kind"] == "place_value_offset":
+            parsed = parse_place_value_prompt(text)
+            return bool(
+                parsed
+                and parsed[0] in profile["offsets"]
+                and parsed[1] in profile["directions"]
+                and (
+                    profile["digit_count"] is None
+                    or len(str(parsed[2])) == profile["digit_count"]
+                )
+            )
+        if profile["kind"] == "arithmetic":
+            parsed = extract_math_operation_and_operands(text)
+            if parsed is None:
+                return False
+            operator, left, right = parsed
+            return (
+                operator == profile["operator"]
+                and (len(str(left)), len(str(right)))
+                == profile["operand_digits"]
+            )
+        if profile["kind"] == "math_concept":
+            normalized = text.casefold()
+            return bool(
+                re.search(profile["signal"], normalized)
+                and (
+                    profile["digit_count"] is None
+                    or any(
+                        len(str(value)) == profile["digit_count"]
+                        for value, _, _ in extract_math_number_mentions(text)
+                    )
+                )
+            )
+        return False
+
+    if profile["kind"] == "literacy":
+        normalized = text.casefold()
+        if not profile["signals"] and not profile["anchors"]:
+            return False
+        topic_anchor = profile.get("topic_anchor", "")
+        if topic_anchor and not re.search(
+            rf"(?<!\w){re.escape(topic_anchor)}(?!\w)",
+            normalized,
+        ):
+            return False
+        if profile["signals"] and not any(
+            re.search(pattern, normalized)
+            for _, pattern in profile["signals"]
+        ):
+            return False
+        if not all(anchor in normalized for anchor in profile["anchors"]):
+            return False
+        if any(name == "silent e" for name, _ in profile["signals"]):
+            silent_e_words = re.findall(r"\b[a-z]{2,}e\b", normalized)
+            if not any(
+                word not in {
+                    "are",
+                    "here",
+                    "there",
+                    "these",
+                    "the",
+                    "where",
+                    "were",
+                }
+                for word in silent_e_words
+            ):
+                return False
+        return True
+
+    if profile["kind"] == "subject_specific":
+        normalized = text.casefold()
+        topic_anchor = profile.get("topic_anchor", "")
+        if not topic_anchor or not re.search(
+            rf"(?<!\w){re.escape(topic_anchor)}(?!\w)",
+            normalized,
+        ):
+            return False
+        return not profile["signals"] or any(
+            re.search(pattern, normalized)
+            for _, pattern in profile["signals"]
         )
 
+    return True
 
-def normalize_practice_questions(questions, subject, grade, interest):
+
+def expected_math_practice_format(homework_details, homework_analysis, profile):
+    if profile["kind"] == "place_value_offset":
+        return "concept"
+    source = homework_details.casefold()
+    combined = (
+        f"{homework_details} {homework_analysis['format']} "
+        f"{homework_analysis['core_skill']}".casefold()
+    )
+    number_word_token = (
+        r"(?:" + "|".join(NUMBER_WORD_VALUES) + r"|hundred|thousand)"
+    )
+    number_word = (
+        number_word_token
+        + rf"(?:[\s-]+(?:and[\s-]+)?{number_word_token})*"
+    )
+    if re.search(r"\bnumber[- ]word\b", combined) or re.search(
+        rf"\b{number_word}\s*(?:\+|-|−|plus|minus)\s*{number_word}\b",
+        source,
+    ):
+        return "number_words"
+    if re.search(r"\b(?:word|story) problem\b", combined):
+        return "themed"
+    if re.search(
+        r"\b(?:equation|arithmetic|number sentence|expression)\b"
+        r"|[+×÷*/]|(?<![A-Za-z])-(?![A-Za-z])"
+        r"|\b(?:plus|minus|times|divided by|multiply|divide)\b",
+        combined,
+    ):
+        return "equation"
+    return "concept"
+
+
+def normalize_practice_questions(
+    questions,
+    subject,
+    homework_analysis,
+    homework_details,
+):
     source_questions = questions if isinstance(questions, list) else []
-    fallback_questions = demo_lesson_for_subject(
+    profile = infer_homework_skill_profile(
+        homework_details,
+        homework_analysis,
         subject,
-        grade,
-        interest,
-    )["questions"]
-    allowed_formats = (
-        ("equation", "number_words", "themed")
+    )
+    expected_format = (
+        expected_math_practice_format(
+            homework_details,
+            homework_analysis,
+            profile,
+        )
         if subject == "Math"
-        else ("concept",)
+        else homework_analysis["format"].strip()
     )
     normalized_questions = []
-    used_formats = set()
 
     for question in source_questions:
         if (
             not isinstance(question, dict)
             or not isinstance(question.get("question"), str)
             or not question["question"].strip()
-            or question.get("format") not in allowed_formats
-            or (
-                subject == "Math"
-                and question["format"] in used_formats
+            or not isinstance(question.get("format"), str)
+            or question["format"].strip().casefold()
+            != expected_format.strip().casefold()
+            or not lesson_item_metadata_matches(question, homework_analysis)
+            or not homework_question_matches_skill(
+                question["question"]
+                if subject == "Math"
+                or not isinstance(question.get("options"), list)
+                else " ".join(
+                    [question["question"]]
+                    + [
+                        option
+                        for option in question.get("options", [])
+                        if isinstance(option, str)
+                    ]
+                ),
+                subject,
+                profile,
             )
         ):
             continue
         try:
             normalize_practice_question(
                 question,
-                len(normalized_questions) + 1,
                 subject,
             )
         except ValueError:
             continue
         normalized_questions.append(question)
-        used_formats.add(question["format"])
         if len(normalized_questions) == 3:
             break
 
-    if subject == "Math":
-        fallbacks_by_format = {
-            question["format"]: question for question in fallback_questions
-        }
-        for required_format in allowed_formats:
-            if required_format in used_formats:
-                continue
-            fallback_question = dict(fallbacks_by_format[required_format])
-            normalize_practice_question(
-                fallback_question,
-                len(normalized_questions) + 1,
-                subject,
-            )
-            normalized_questions.append(fallback_question)
-            used_formats.add(required_format)
-        return normalized_questions[:3]
-
-    for fallback_question in fallback_questions:
-        if len(normalized_questions) == 3:
-            break
-        fallback_question = dict(fallback_question)
-        normalize_practice_question(
-            fallback_question,
-            len(normalized_questions) + 1,
-            subject,
+    if len(normalized_questions) != 3:
+        raise ValueError(
+            "The response must include 3 practice questions for the exact "
+            "homework skill, operation, and number range."
         )
-        normalized_questions.append(fallback_question)
-    return normalized_questions[:3]
+    return normalized_questions
 
 
-def parse_lesson_response(response_text, grade, requested_subject, interest=""):
+def lesson_item_metadata_matches(item, homework_analysis):
+    metadata_fields = (
+        ("topic", "topic"),
+        ("skill", "core_skill"),
+        ("difficulty_level", "difficulty_level"),
+    )
+    return all(
+        isinstance(item.get(item_field), str)
+        and " ".join(item[item_field].split()).casefold()
+        == " ".join(homework_analysis[analysis_field].split()).casefold()
+        for item_field, analysis_field in metadata_fields
+    )
+
+
+def parse_lesson_response(
+    response_text,
+    grade,
+    requested_subject,
+    homework_details="",
+):
     lesson = json.loads(response_text)
     if not isinstance(lesson, dict):
         raise ValueError("The response must be a JSON object.")
@@ -1654,7 +2384,7 @@ def parse_lesson_response(response_text, grade, requested_subject, interest=""):
             not isinstance(homework_analysis.get(field), str)
             or not homework_analysis[field].strip()
             or len(homework_analysis[field]) > 200
-            for field in ("core_skill", "difficulty_level", "format")
+            for field in ("topic", "core_skill", "difficulty_level", "format")
         )
     ):
         raise ValueError("The response is missing a valid homework skill analysis.")
@@ -1704,7 +2434,6 @@ def parse_lesson_response(response_text, grade, requested_subject, interest=""):
         or visual_diagram["kind"] not in SUBJECT_DIAGRAM_KINDS[subject]
         or not isinstance(visual_diagram.get("title"), str)
         or not visual_diagram["title"].strip()
-        or not isinstance(visual_diagram.get("illustration_svg"), str)
         or not isinstance(visual_diagram.get("items"), list)
         or not 2 <= len(visual_diagram["items"]) <= 8
     ):
@@ -1721,22 +2450,114 @@ def parse_lesson_response(response_text, grade, requested_subject, interest=""):
             or item.get("category") not in DIAGRAM_CATEGORIES[diagram_kind]
         ):
             raise ValueError("A visual diagram item is not in the expected format.")
-    visual_diagram["illustration_svg"] = sanitize_svg(
-        visual_diagram["illustration_svg"]
-    )
     if not isinstance(home_activity, str):
         raise ValueError("The response is missing its optional home activity field.")
     if subject == "Science" and not home_activity.strip():
         raise ValueError("A science lesson must include a safe home activity.")
 
+    skill_profile = infer_homework_skill_profile(
+        homework_details,
+        homework_analysis,
+        subject,
+    )
+    visual_context = " ".join(
+        [
+            homework_details,
+            homework_analysis["topic"],
+            homework_analysis["core_skill"],
+            visual_diagram["title"],
+            *(
+                item["text"]
+                for item in visual_diagram["items"]
+                if isinstance(item, dict) and isinstance(item.get("text"), str)
+            ),
+        ]
+    )
+    picture_source_context = " ".join(
+        [
+            homework_analysis["topic"],
+            homework_analysis["core_skill"],
+            visual_diagram["title"],
+            *(
+                item["text"]
+                for item in visual_diagram["items"]
+                if isinstance(item, dict) and isinstance(item.get("text"), str)
+            ),
+        ]
+    )
+    visual_diagram["visual_data"] = normalize_visual_data(
+        visual_diagram,
+        subject,
+        visual_context,
+        skill_profile,
+        homework_analysis["topic"],
+        grade,
+        homework_details,
+        picture_context=picture_source_context,
+    )
+    visual_diagram["illustration_svg"] = make_subject_specific_svg(
+        subject,
+        visual_context,
+        skill_profile,
+        homework_analysis["topic"],
+        visual_data=visual_diagram["visual_data"],
+        grade=grade,
+        grounding_text=homework_details,
+    )
     questions = normalize_practice_questions(
         questions,
         subject,
-        grade,
-        interest if isinstance(interest, str) else "",
+        homework_analysis,
+        homework_details,
     )
+    for question_number, question in enumerate(questions, start=1):
+        question_context = question["question"]
+        if subject != "Math":
+            question_context += " " + " ".join(question["options"])
+        svg_question_context = question["question"]
+        correct_index = question.get("correct_index", -1)
+        if (
+            isinstance(correct_index, int)
+            and 0 <= correct_index < len(question["options"])
+        ):
+            grounding_context = (
+                f"{homework_details} {homework_analysis['topic']} "
+                f"{homework_analysis['core_skill']} {question_context} "
+                f"{question['options'][correct_index]}"
+            )
+        else:
+            grounding_context = (
+                f"{homework_details} {homework_analysis['topic']} "
+                f"{homework_analysis['core_skill']} {question_context}"
+            )
+        question["visual_data"] = normalize_visual_data(
+            question.get("visual_data"),
+            subject,
+            svg_question_context,
+            skill_profile,
+            homework_analysis["topic"],
+            grade,
+            grounding_context,
+            question["options"][correct_index]
+            if isinstance(correct_index, int)
+            and 0 <= correct_index < len(question["options"])
+            else "",
+            picture_context=(
+                f"{picture_source_context} {question['question']}"
+            ),
+        )
+        question["illustration_svg"] = make_subject_specific_svg(
+            subject,
+            svg_question_context,
+            skill_profile,
+            homework_analysis["topic"],
+            question_number,
+            visual_data=question["visual_data"],
+            grade=grade,
+            grounding_text=homework_details,
+        )
 
-    for problem in worksheet_problems:
+    for problem_number, problem in enumerate(worksheet_problems, start=1):
         if (
             not isinstance(problem, dict)
             or not isinstance(problem.get("question"), str)
@@ -1744,14 +2565,46 @@ def parse_lesson_response(response_text, grade, requested_subject, interest=""):
             or not isinstance(problem.get("format"), str)
             or problem["format"].strip().casefold()
             != homework_analysis["format"].strip().casefold()
+            or not lesson_item_metadata_matches(problem, homework_analysis)
             or not isinstance(problem.get("answer"), str)
             or not problem["answer"].strip()
-            or not isinstance(problem.get("illustration_svg"), str)
+            or not homework_question_matches_skill(
+                problem["question"]
+                if subject == "Math"
+                else f"{problem['question']} {problem['answer']}",
+                subject,
+                skill_profile,
+            )
         ):
             raise ValueError(
-                "Each worksheet problem must match the analyzed source format and include an answer and illustration."
+                "Each worksheet problem must match the exact analyzed skill, "
+                "operation, number range, format, and include an answer and illustration."
             )
-        problem["illustration_svg"] = sanitize_svg(problem["illustration_svg"])
+        problem["visual_data"] = normalize_visual_data(
+            problem.get("visual_data"),
+            subject,
+            problem["question"],
+            skill_profile,
+            homework_analysis["topic"],
+            grade,
+            f"{homework_details} {homework_analysis['topic']} "
+            f"{homework_analysis['core_skill']} {problem['question']} "
+            f"{problem['answer']}",
+            problem["answer"],
+            picture_context=(
+                f"{picture_source_context} {problem['question']}"
+            ),
+        )
+        problem["illustration_svg"] = make_subject_specific_svg(
+            subject,
+            problem["question"],
+            skill_profile,
+            homework_analysis["topic"],
+            problem_number,
+            visual_data=problem["visual_data"],
+            grade=grade,
+            grounding_text=homework_details,
+        )
 
     return {
         "subject": subject,
@@ -1784,7 +2637,14 @@ def make_visual_diagram(diagram):
     )
     separator = (
         '<span class="visual-arrow" aria-hidden="true">→</span>'
-        if kind in ("number_line", "timeline", "cause_effect") or word_chain
+        if kind in (
+            "number_line",
+            "timeline",
+            "cause_effect",
+            "cycle",
+            "map_path",
+        )
+        or word_chain
         else ""
     )
     content = separator.join(items)
@@ -1885,6 +2745,10 @@ def demo_interest_word(interest):
 def demo_illustration_svg(subject, interest, caption, variation=0):
     theme = demo_interest_word(interest)
     topic = theme[:16].title()
+    if subject == "Math":
+        exact_math_svg = make_grouped_dot_math_svg(caption)
+        if exact_math_svg:
+            return exact_math_svg
     subject_label = {
         "Reading & Comprehension": "Reading",
         "Grammar & Writing": "Writing",
@@ -1969,23 +2833,6 @@ def demo_illustration_svg(subject, interest, caption, variation=0):
         add(root, "polygon", {"points": f"{theme_x},39 {int(theme_x) + 4},48 {int(theme_x) + 14},50 {int(theme_x) + 6},57 {int(theme_x) + 8},66 {theme_x},61 {int(theme_x) - 8},66 {int(theme_x) - 6},57 {int(theme_x) - 14},50 {int(theme_x) - 4},48", "fill": "#F472B6"})
 
     if subject == "Math":
-        numbers = [int(value) for value in re.findall(r"\d+", caption)[:2]]
-        groups = [min(value, 6) for value in numbers] or [3, 2]
-        for group_index, count in enumerate(groups[:2]):
-            color = "#7C3AED" if group_index == 0 else "#0891B2"
-            for dot_index in range(count):
-                add(
-                    root,
-                    "circle",
-                    {
-                        "cx": str(58 + group_index * 105 + (dot_index % 3) * 23),
-                        "cy": str(76 + (dot_index // 3) * 23),
-                        "r": "8",
-                        "fill": color,
-                        "stroke": "#FFFFFF",
-                        "stroke-width": "2",
-                    },
-                )
         add(root, "line", {"x1": "38", "y1": "145", "x2": "282", "y2": "145", "stroke": "#0F172A", "stroke-width": "3"})
         for tick in range(6):
             x_position = 48 + tick * 43
@@ -2042,17 +2889,99 @@ def demo_illustration_svg(subject, interest, caption, variation=0):
     return sanitize_svg(svg_markup)
 
 
+def make_place_value_number_line_svg(step, base, direction):
+    root = ET.Element(
+        "svg",
+        {"viewBox": "0 0 320 180", "width": "320", "height": "180"},
+    )
+    ET.SubElement(root, "title").text = (
+        f"{step} {direction} number line centered on {base}"
+    )
+    ET.SubElement(
+        root,
+        "rect",
+        {
+            "x": "3",
+            "y": "3",
+            "width": "314",
+            "height": "174",
+            "rx": "18",
+            "fill": "#F8FAFC",
+            "stroke": "#0284C7",
+            "stroke-width": "3",
+        },
+    )
+    ET.SubElement(
+        root,
+        "text",
+        {
+            "x": "160",
+            "y": "34",
+            "text-anchor": "middle",
+            "fill": "#0F172A",
+            "font-size": "15",
+            "font-weight": "bold",
+        },
+    ).text = f"{step} more / {step} less"
+    values = (base - step, base, base + step)
+    ET.SubElement(
+        root,
+        "line",
+        {
+            "x1": "42",
+            "y1": "88",
+            "x2": "278",
+            "y2": "88",
+            "stroke": "#334155",
+            "stroke-width": "4",
+        },
+    )
+    for index, (x_position, value) in enumerate(zip((64, 160, 256), values)):
+        ET.SubElement(
+            root,
+            "circle",
+            {
+                "cx": str(x_position),
+                "cy": "88",
+                "r": "12" if index == 1 else "9",
+                "fill": "#FDE68A" if index == 1 else "#BFDBFE",
+                "stroke": "#0F172A",
+                "stroke-width": "2",
+            },
+        )
+        ET.SubElement(
+            root,
+            "text",
+            {
+                "x": str(x_position),
+                "y": "126",
+                "text-anchor": "middle",
+                "fill": "#0F172A",
+                "font-size": "18",
+                "font-weight": "bold",
+            },
+        ).text = str(value)
+    return sanitize_svg(
+        ET.tostring(root, encoding="unicode", short_empty_elements=True)
+    )
+
+
 def make_grouped_dot_math_svg(question_text):
     if not isinstance(question_text, str):
         return None
 
-    match = SIMPLE_MATH_EQUATION_PATTERN.fullmatch(question_text)
-    if match is None:
+    place_value = parse_place_value_prompt(question_text)
+    if place_value:
+        step, direction, base = place_value
+        return make_place_value_number_line_svg(step, base, direction)
+
+    problem = extract_math_operation_and_operands(question_text)
+    if problem is None:
         return None
 
-    left_count, operator, right_count = match.groups()
-    left_count = int(left_count)
-    right_count = int(right_count)
+    operator, left_count, right_count = problem
+    if operator not in {"+", "-"} or max(left_count, right_count) > 999:
+        return None
     root = ET.Element(
         "svg",
         {"viewBox": "0 0 320 180", "width": "320", "height": "180"},
@@ -2084,6 +3013,28 @@ def make_grouped_dot_math_svg(question_text):
             cell_x = min(14, width / columns)
             cell_y = min(14, height / rows)
             radius = min(5, cell_x * 0.32, cell_y * 0.32)
+            normal_group = ET.SubElement(
+                root,
+                "g",
+                {
+                    "fill": color,
+                    "stroke": "#0F172A",
+                    "stroke-width": "1.5",
+                },
+            )
+            crossed_group = (
+                ET.SubElement(
+                    root,
+                    "g",
+                    {
+                        "fill": "#FECDD3",
+                        "stroke": "#BE123C",
+                        "stroke-width": "1.5",
+                    },
+                )
+                if cross_count
+                else None
+            )
             for index in range(count):
                 row = index // columns
                 column = index % columns
@@ -2093,18 +3044,15 @@ def make_grouped_dot_math_svg(question_text):
                 cx = center_x + column * cell_x
                 cy = center_y + row * cell_y
                 crossed_out = index >= count - cross_count
-                ET.SubElement(
-                    root,
-                    "circle",
-                    {
-                        "cx": f"{cx:.1f}",
-                        "cy": f"{cy:.1f}",
-                        "r": f"{radius:.1f}",
-                        "fill": "#FECDD3" if crossed_out else color,
-                        "stroke": "#BE123C" if crossed_out else "#0F172A",
-                        "stroke-width": "1.5",
-                    },
-                )
+                if crossed_out and crossed_group is None:
+                    raise ValueError("A crossed-out math group is missing its SVG container.")
+                group = crossed_group if crossed_out else normal_group
+                attributes = {
+                    "cx": f"{cx:.1f}",
+                    "cy": f"{cy:.1f}",
+                    "r": f"{radius:.1f}",
+                }
+                ET.SubElement(group, "circle", attributes)
                 if crossed_out:
                     mark_size = radius * 0.75
                     for x1, y1, x2, y2 in (
@@ -2112,15 +3060,13 @@ def make_grouped_dot_math_svg(question_text):
                         (cx - mark_size, cy + mark_size, cx + mark_size, cy - mark_size),
                     ):
                         ET.SubElement(
-                            root,
+                            group,
                             "line",
                             {
                                 "x1": f"{x1:.1f}",
                                 "y1": f"{y1:.1f}",
                                 "x2": f"{x2:.1f}",
                                 "y2": f"{y2:.1f}",
-                                "stroke": "#BE123C",
-                                "stroke-width": "1.5",
                             },
                         )
             return
@@ -2254,6 +3200,939 @@ def make_grouped_dot_math_svg(question_text):
         ).text = "−"
         add_group(left_count, 18, 60, 118, 90, "#4F46E5")
         add_group(right_count, 184, 60, 118, 90, "#BE123C")
+
+    return sanitize_svg(
+        ET.tostring(root, encoding="unicode", short_empty_elements=True)
+    )
+
+
+def picture_clue_from_text(text):
+    normalized = text.casefold()
+    return next(
+        (
+            word
+            for word in PICTURE_CLUE_WORDS
+            if re.search(rf"(?<!\w){re.escape(word)}s?(?!\w)", normalized)
+        ),
+        "",
+    )
+
+
+def picture_clue_from_blank(text, answer):
+    match = re.search(r"\b[a-z]*_+[a-z]*\b", text.casefold())
+    if not match or not isinstance(answer, str) or not answer.strip():
+        return ""
+    completed = re.sub(r"_+", answer.strip().casefold(), match.group())
+    return completed if completed in PICTURE_CLUE_WORDS else ""
+
+
+def default_visual_data(subject, text, skill_profile, topic="", grade=""):
+    combined = f"{topic} {text}".casefold()
+    topic_label = " ".join(
+        re.findall(r"[A-Za-z0-9'-]+", topic or skill_profile.get("topic_anchor", ""))
+    )[:28] or subject
+    picture_clue = (
+        picture_clue_from_text(combined)
+        if grade in ("Kindergarten", "1st Grade")
+        and subject in ("Reading & Comprehension", "Spelling, Phonics & Vocabulary")
+        else ""
+    )
+
+    if subject == "Math":
+        kind = (
+            "number_line"
+            if skill_profile.get("kind") == "place_value_offset"
+            else "equation"
+        )
+        values = [
+            str(value)
+            for value, _, _ in extract_math_number_mentions(text)
+        ][:3]
+        items = [
+            {"label": f"Number {index + 1}", "text": value, "category": "number"}
+            for index, value in enumerate(values)
+        ]
+        if len(items) < 2:
+            items = [
+                {"label": "Start", "text": topic_label, "category": "number"},
+                {
+                    "label": "Next step",
+                    "text": "Use the same math skill",
+                    "category": (
+                        "jump" if kind == "number_line" else "operator"
+                    ),
+                },
+            ]
+    elif subject == "Reading & Comprehension":
+        kind = "clue_words"
+        clue = next(
+            (
+                word
+                for word in ("because", "before", "after", "first", "next", "when", "then")
+                if re.search(rf"\b{word}\b", combined)
+            ),
+            "clue",
+        )
+        items = [
+            {"label": "Clue word", "text": clue, "category": "clue"},
+            {"label": "Story detail", "text": topic_label, "category": "detail"},
+        ]
+    elif subject == "Grammar & Writing":
+        kind = "sentence_parts"
+        items = [
+            {"label": "Noun", "text": topic_label, "category": "noun"},
+            {"label": "Verb", "text": "action word", "category": "verb"},
+            {"label": "End mark", "text": ".", "category": "punctuation"},
+        ]
+    elif subject == "Spelling, Phonics & Vocabulary":
+        kind = "word_helper"
+        blank_word = re.search(r"\b[a-z]{1,}(?:_[a-z]*)+\b", combined)
+        word = blank_word.group() if blank_word else ""
+        if not word:
+            word_match = re.search(r"\b[a-z]{2,}\b", text.casefold())
+            word = word_match.group() if word_match else topic_label.casefold()
+        if any(name == "sight word" for name, _ in skill_profile.get("signals", [])):
+            items = [{"label": "Sight word", "text": word[:18], "category": "word"}]
+        else:
+            tiles = [
+                "?" if character == "_" else character
+                for character in word
+                if character.isalpha() or character == "_"
+            ][:8]
+            items = [
+                {
+                    "label": "Sound tile",
+                    "text": tile,
+                    "category": "vowel" if tile in "aeiou" else "letter",
+                }
+                for tile in tiles
+            ]
+        if len(items) < 2:
+            items = [
+                {"label": "Sound", "text": "letter", "category": "consonant"},
+                {"label": "Sound", "text": "pattern", "category": "blend"},
+            ]
+    elif subject == "Science":
+        cycle = any(
+            name == "life cycle"
+            for name, _ in skill_profile.get("signals", [])
+        )
+        kind = "cycle" if cycle else "cause_effect"
+        if cycle:
+            items = [
+                {"label": "Stage 1", "text": topic_label, "category": "stage"},
+                {"label": "Stage 2", "text": "Next stage", "category": "stage"},
+                {"label": "Stage 3", "text": "Later stage", "category": "stage"},
+            ]
+        else:
+            items = [
+                {"label": "Cause", "text": topic_label, "category": "cause"},
+                {"label": "Effect", "text": "What changes", "category": "effect"},
+                {"label": "Observe", "text": "Look closely", "category": "test"},
+            ]
+    else:
+        map_path = any(name == "maps" for name, _ in skill_profile.get("signals", []))
+        kind = "map_path" if map_path else "timeline"
+        categories = ("place", "direction", "place") if map_path else ("event",) * 3
+        items = [
+            {"label": f"Step {index + 1}", "text": topic_label, "category": category}
+            for index, category in enumerate(categories)
+        ]
+
+    return {
+        "kind": kind,
+        "picture_clue": picture_clue,
+        "items": items[:5],
+    }
+
+
+def normalize_visual_data(
+    visual_data,
+    subject,
+    text,
+    skill_profile,
+    topic="",
+    grade="",
+    grounding_text="",
+    answer_text="",
+    picture_context="",
+):
+    fallback = default_visual_data(subject, text, skill_profile, topic, grade)
+    answer_text = answer_text if isinstance(answer_text, str) else ""
+    grounding = f"{grounding_text} {topic} {text}".casefold()
+    picture_grounding = (
+        picture_context if isinstance(picture_context, str) else ""
+    ).casefold()
+    signals = {
+        name for name, _ in skill_profile.get("signals", [])
+    }
+    if not fallback["picture_clue"]:
+        fallback["picture_clue"] = picture_clue_from_text(picture_grounding)
+    if not fallback["picture_clue"]:
+        fallback["picture_clue"] = picture_clue_from_blank(text, answer_text)
+    if "sight word" in signals and not fallback["picture_clue"]:
+        fallback["picture_clue"] = "book"
+    if "sight word" in signals and answer_text.strip():
+        fallback["items"] = [
+            {
+                "label": "Sight word",
+                "text": answer_text.strip()[:18],
+                "category": "word",
+            },
+            {
+                "label": "Word card",
+                "text": fallback["picture_clue"] or "Read it",
+                "category": "example",
+            },
+        ]
+    if subject == "Science" and "life cycle" in signals:
+        required_kind = "cycle"
+    elif subject == "Social Studies" and "maps" in signals:
+        required_kind = "map_path"
+    else:
+        required_kind = None
+    if (
+        not isinstance(visual_data, dict)
+        or visual_data.get("kind") not in VISUAL_DATA_KINDS.get(subject, set())
+        or (
+            required_kind is not None
+            and visual_data.get("kind") != required_kind
+        )
+        or not isinstance(visual_data.get("items"), list)
+    ):
+        return fallback
+
+    allowed_categories = VISUAL_DATA_CATEGORIES.get(visual_data["kind"], set())
+    answer_tokens = [
+        token
+        for token in re.findall(r"[a-z0-9]+", answer_text.casefold())
+        if token not in {"a", "an", "and", "for", "in", "of", "on", "the", "to"}
+    ]
+    items = []
+    for item in visual_data["items"][:5]:
+        if not isinstance(item, dict):
+            continue
+        label = item.get("label")
+        item_text = item.get("text")
+        category = item.get("category")
+        if (
+            not isinstance(label, str)
+            or not isinstance(item_text, str)
+            or not isinstance(category, str)
+            or not label.strip()
+            or not item_text.strip()
+            or len(label) > 24
+            or len(item_text) > 36
+            or category not in allowed_categories
+            or re.search(r"[<>]", label + item_text)
+        ):
+            continue
+        key_tokens = [
+            token
+            for token in re.findall(r"[a-z0-9]+", item_text.casefold())
+            if len(token) > 2
+        ]
+        item_answer_tokens = [
+            token
+            for token in re.findall(r"[a-z0-9]+", item_text.casefold())
+            if token not in {"a", "an", "and", "for", "in", "of", "on", "the", "to"}
+        ]
+        if answer_tokens and item_answer_tokens:
+            if (
+                item_answer_tokens == answer_tokens
+                or (
+                    len(answer_tokens) > 1
+                    and all(token in item_answer_tokens for token in answer_tokens)
+                )
+            ):
+                continue
+        if key_tokens and not any(
+            re.search(rf"(?<!\w){re.escape(token.rstrip('s'))}s?(?!\w)", grounding)
+            for token in key_tokens
+        ):
+            continue
+        items.append(
+            {
+                "label": label.strip(),
+                "text": item_text.strip(),
+                "category": category,
+            }
+        )
+
+    picture_clue = visual_data.get("picture_clue", "")
+    if (
+        not isinstance(picture_clue, str)
+        or len(picture_clue) > 24
+        or re.search(r"[^A-Za-z0-9' -]", picture_clue)
+        or (
+            picture_clue
+            and not re.search(
+                rf"(?<!\w){re.escape(picture_clue.casefold())}(?!\w)",
+                picture_grounding,
+            )
+            and picture_clue != fallback["picture_clue"]
+        )
+    ):
+        picture_clue = ""
+    if not picture_clue:
+        picture_clue = fallback["picture_clue"]
+
+    if len(items) < 2:
+        return fallback
+    return {
+        "kind": visual_data["kind"],
+        "picture_clue": picture_clue,
+        "items": items,
+    }
+
+
+def add_picture_clue_icon(root, concept, x, y, size, palette):
+    concept = (concept or "picture").casefold().strip()
+    cx = x + size / 2
+    cy = y + size / 2
+    scale = size / 64
+    color = palette[2]
+    accent = palette[3]
+    outline = "#0F172A"
+
+    def circle(px, py, radius, fill, stroke=outline, width=2):
+        ET.SubElement(
+            root,
+            "circle",
+            {
+                "cx": f"{px:.1f}",
+                "cy": f"{py:.1f}",
+                "r": f"{radius:.1f}",
+                "fill": fill,
+                "stroke": stroke,
+                "stroke-width": str(width),
+            },
+        )
+
+    def ellipse(px, py, rx, ry, fill, stroke=outline, width=2):
+        ET.SubElement(
+            root,
+            "ellipse",
+            {
+                "cx": f"{px:.1f}",
+                "cy": f"{py:.1f}",
+                "rx": f"{rx:.1f}",
+                "ry": f"{ry:.1f}",
+                "fill": fill,
+                "stroke": stroke,
+                "stroke-width": str(width),
+            },
+        )
+
+    def polygon(points, fill):
+        ET.SubElement(
+            root,
+            "polygon",
+            {
+                "points": " ".join(
+                    f"{x + px * scale:.1f},{y + py * scale:.1f}"
+                    for px, py in points
+                ),
+                "fill": fill,
+                "stroke": outline,
+                "stroke-width": "2",
+                "stroke-linejoin": "round",
+            },
+        )
+
+    def line(x1, y1, x2, y2, stroke=outline, width=2):
+        ET.SubElement(
+            root,
+            "line",
+            {
+                "x1": f"{x + x1 * scale:.1f}",
+                "y1": f"{y + y1 * scale:.1f}",
+                "x2": f"{x + x2 * scale:.1f}",
+                "y2": f"{y + y2 * scale:.1f}",
+                "stroke": stroke,
+                "stroke-width": str(width),
+                "stroke-linecap": "round",
+            },
+        )
+
+    circle(cx, cy, size * 0.47, palette[0], "#0284C7", 2)
+    if concept in {"cat", "dog", "rabbit", "bunny"}:
+        if concept == "cat":
+            polygon([(14, 25), (18, 8), (31, 18)], color)
+            polygon([(34, 18), (48, 8), (51, 26)], color)
+        elif concept in {"rabbit", "bunny"}:
+            ellipse(x + 25 * scale, y + 15 * scale, 7 * scale, 18 * scale, color)
+            ellipse(x + 40 * scale, y + 15 * scale, 7 * scale, 18 * scale, color)
+        else:
+            ellipse(x + 15 * scale, y + 27 * scale, 8 * scale, 17 * scale, color)
+            ellipse(x + 49 * scale, y + 27 * scale, 8 * scale, 17 * scale, color)
+        ellipse(cx, y + 37 * scale, 19 * scale, 17 * scale, color)
+        circle(x + 26 * scale, y + 36 * scale, 1.8 * scale, outline, outline, 1)
+        circle(x + 38 * scale, y + 36 * scale, 1.8 * scale, outline, outline, 1)
+        polygon([(29, 42), (35, 42), (32, 46)], "#FB7185")
+        line(18, 42, 27, 44)
+        line(37, 44, 46, 42)
+    elif concept in {"bird", "fish", "bee", "bug", "butterfly"}:
+        if concept == "fish":
+            ellipse(cx, cy, 18 * scale, 12 * scale, color)
+            polygon([(14, 32), (3, 21), (3, 43)], accent)
+            circle(x + 46 * scale, y + 29 * scale, 2 * scale, outline, outline, 1)
+        elif concept == "bird":
+            ellipse(cx, cy + 2 * scale, 17 * scale, 13 * scale, color)
+            polygon([(47, 29), (59, 34), (47, 39)], "#F97316")
+            ellipse(x + 27 * scale, y + 35 * scale, 9 * scale, 6 * scale, accent, outline, 1)
+            circle(x + 43 * scale, y + 28 * scale, 2 * scale, outline, outline, 1)
+        elif concept == "butterfly":
+            ellipse(x + 20 * scale, y + 26 * scale, 12 * scale, 10 * scale, color)
+            ellipse(x + 44 * scale, y + 26 * scale, 12 * scale, 10 * scale, accent)
+            ellipse(x + 20 * scale, y + 41 * scale, 9 * scale, 7 * scale, accent)
+            ellipse(x + 44 * scale, y + 41 * scale, 9 * scale, 7 * scale, color)
+            ellipse(cx, cy, 3 * scale, "#7C3AED")
+            line(30, 18, 26, 10, "#7C3AED")
+            line(34, 18, 39, 10, "#7C3AED")
+        else:
+            ellipse(cx, cy, 14 * scale, 17 * scale, color)
+            circle(x + 22 * scale, y + 18 * scale, 8 * scale, accent)
+            circle(x + 42 * scale, y + 18 * scale, 8 * scale, accent)
+            for px in (20, 44):
+                line(px, 40, px - 8, 50)
+                line(px, 40, px + 8, 50)
+            circle(x + 27 * scale, y + 25 * scale, 1.6 * scale, outline, outline, 1)
+            circle(x + 37 * scale, y + 25 * scale, 1.6 * scale, outline, outline, 1)
+    elif concept in {"sun", "moon", "star"}:
+        if concept == "sun":
+            for angle in range(0, 360, 45):
+                radians = math.radians(angle)
+                line(
+                    32 + 22 * math.cos(radians),
+                    32 + 22 * math.sin(radians),
+                    32 + 28 * math.cos(radians),
+                    32 + 28 * math.sin(radians),
+                    "#F59E0B",
+                    3,
+                )
+            circle(cx, cy, 17 * scale, "#FDE047", "#B45309", 2)
+        elif concept == "star":
+            polygon([(32, 6), (38, 25), (58, 25), (42, 37), (48, 57), (32, 45), (16, 57), (22, 37), (6, 25), (26, 25)], "#FDE047")
+        else:
+            circle(cx, cy, 21 * scale, "#FDE68A", "#B45309", 2)
+            circle(x + 43 * scale, y + 23 * scale, 19 * scale, palette[0], palette[0], 0)
+    elif concept in {"apple", "flower", "tree", "plant", "seed"}:
+        if concept == "apple":
+            circle(cx, cy + 4 * scale, 18 * scale, "#FB7185")
+            line(32, 18, 34, 10, "#166534", 3)
+            ellipse(x + 40 * scale, y + 15 * scale, 8 * scale, 4 * scale, "#4ADE80")
+        elif concept == "flower":
+            for px, py in ((32, 16), (45, 28), (40, 43), (24, 43), (19, 28)):
+                circle(x + px * scale, y + py * scale, 8 * scale, "#F9A8D4")
+            circle(cx, y + 31 * scale, 8 * scale, "#FDE047")
+            line(32, 39, 32, 56, "#15803D", 3)
+            ellipse(x + 24 * scale, y + 49 * scale, 7 * scale, 3 * scale, "#4ADE80")
+        elif concept in {"tree", "plant"}:
+            ET.SubElement(root, "rect", {"x": f"{x + 27 * scale:.1f}", "y": f"{y + 34 * scale:.1f}", "width": f"{10 * scale:.1f}", "height": f"{21 * scale:.1f}", "rx": "2", "fill": "#92400E"})
+            for px, py in ((23, 30), (39, 30), (31, 20)):
+                circle(x + px * scale, y + py * scale, 12 * scale, "#4ADE80")
+        else:
+            ellipse(cx, cy, 12 * scale, 18 * scale, "#FDE68A")
+            line(23, 27, 41, 37, "#F59E0B", 2)
+    elif concept in {"house", "bridge", "boat", "ship"}:
+        if concept == "house":
+            ET.SubElement(root, "rect", {"x": f"{x + 15 * scale:.1f}", "y": f"{y + 29 * scale:.1f}", "width": f"{34 * scale:.1f}", "height": f"{25 * scale:.1f}", "rx": "2", "fill": "#FDE68A", "stroke": outline, "stroke-width": "2"})
+            polygon([(12, 31), (32, 12), (53, 31)], "#FB7185")
+            ET.SubElement(root, "rect", {"x": f"{x + 28 * scale:.1f}", "y": f"{y + 40 * scale:.1f}", "width": f"{9 * scale:.1f}", "height": f"{14 * scale:.1f}", "fill": "#7C3AED", "stroke": outline, "stroke-width": "1"})
+        elif concept == "boat" or concept == "ship":
+            polygon([(10, 40), (54, 40), (46, 52), (20, 52)], "#38BDF8")
+            polygon([(28, 12), (28, 38), (12, 38)], "#FDE68A")
+            line(30, 12, 30, 40, outline, 2)
+        else:
+            line(9, 40, 55, 40, "#92400E", 4)
+            for px in (18, 32, 46):
+                line(px, 40, px, 50, "#92400E", 3)
+            line(13, 51, 51, 51, "#38BDF8", 3)
+    elif concept in {"map", "book", "hat"}:
+        if concept == "hat":
+            ET.SubElement(root, "rect", {"x": f"{x + 16 * scale:.1f}", "y": f"{y + 27 * scale:.1f}", "width": f"{32 * scale:.1f}", "height": f"{22 * scale:.1f}", "rx": "5", "fill": "#A78BFA", "stroke": outline, "stroke-width": "2"})
+            ET.SubElement(root, "rect", {"x": f"{x + 9 * scale:.1f}", "y": f"{y + 45 * scale:.1f}", "width": f"{46 * scale:.1f}", "height": f"{7 * scale:.1f}", "rx": "3", "fill": "#8B5CF6", "stroke": outline, "stroke-width": "2"})
+        elif concept == "map":
+            ET.SubElement(root, "rect", {"x": f"{x + 12 * scale:.1f}", "y": f"{y + 15 * scale:.1f}", "width": f"{40 * scale:.1f}", "height": f"{36 * scale:.1f}", "rx": "3", "fill": "#FEF3C7", "stroke": outline, "stroke-width": "2"})
+            line(25, 16, 25, 50, "#0EA5E9", 2)
+            line(40, 16, 40, 50, "#0EA5E9", 2)
+            circle(x + 33 * scale, y + 31 * scale, 4 * scale, "#EF4444")
+        else:
+            ET.SubElement(root, "rect", {"x": f"{x + 13 * scale:.1f}", "y": f"{y + 15 * scale:.1f}", "width": f"{38 * scale:.1f}", "height": f"{36 * scale:.1f}", "rx": "3", "fill": "#FDE68A", "stroke": outline, "stroke-width": "2"})
+            line(32, 16, 32, 50, "#7C3AED", 2)
+            line(18, 27, 27, 27, "#0284C7", 2)
+            line(37, 27, 47, 27, "#0284C7", 2)
+    elif concept in {"said", "say"}:
+        ET.SubElement(
+            root,
+            "rect",
+            {
+                "x": f"{x + 10 * scale:.1f}",
+                "y": f"{y + 13 * scale:.1f}",
+                "width": f"{44 * scale:.1f}",
+                "height": f"{31 * scale:.1f}",
+                "rx": "10",
+                "fill": "#FFFFFF",
+                "stroke": outline,
+                "stroke-width": "2",
+            },
+        )
+        polygon([(21, 43), (18, 54), (32, 43)], "#FFFFFF")
+        for px in (24, 32, 40):
+            circle(x + px * scale, y + 29 * scale, 2 * scale, "#7C3AED", "#7C3AED", 1)
+    elif concept in {"egg", "water", "rain"}:
+        if concept == "egg":
+            ellipse(cx, cy, 15 * scale, 22 * scale, "#FEF3C7")
+            line(19, 33, 45, 33, "#F59E0B", 3)
+        else:
+            for px, py in ((22, 25), (35, 18), (43, 35)):
+                ellipse(x + px * scale, y + py * scale, 5 * scale, 8 * scale, "#38BDF8")
+    else:
+        # A labeled picture tile avoids substituting an unrelated object.
+        ET.SubElement(root, "rect", {"x": f"{x + 11 * scale:.1f}", "y": f"{y + 12 * scale:.1f}", "width": f"{42 * scale:.1f}", "height": f"{40 * scale:.1f}", "rx": "8", "fill": palette[2], "stroke": outline, "stroke-width": "2"})
+
+
+def make_subject_specific_svg(
+    subject,
+    question_text,
+    skill_profile,
+    topic="",
+    variation=0,
+    visual_data=None,
+    grade="",
+    grounding_text="",
+):
+    question_text = question_text if isinstance(question_text, str) else ""
+    topic = topic if isinstance(topic, str) else ""
+    combined = f"{topic} {question_text}".casefold()
+    topic_label = " ".join(
+        re.findall(r"[A-Za-z0-9'-]+", topic or skill_profile.get("topic_anchor", ""))
+    )[:24]
+    if not topic_label:
+        topic_label = subject
+    subject_label = {
+        "Reading & Comprehension": "Reading",
+        "Grammar & Writing": "Grammar",
+        "Spelling, Phonics & Vocabulary": "Phonics",
+        "Social Studies": "History",
+    }.get(subject, subject)
+
+    if subject == "Math":
+        if skill_profile.get("kind") == "place_value_offset":
+            place_value = parse_place_value_prompt(question_text)
+            if place_value:
+                step, direction, base = place_value
+                return make_place_value_number_line_svg(step, base, direction)
+            digit_count = skill_profile.get("digit_count")
+            bases = [
+                value
+                for value, _, _ in extract_math_number_mentions(question_text)
+                if value not in skill_profile.get("offsets", set())
+                and (
+                    digit_count is None
+                    or len(str(value)) == digit_count
+                )
+            ]
+            if bases:
+                step = min(skill_profile.get("offsets", {10}))
+                direction = (
+                    "more"
+                    if "more" in skill_profile.get("directions", set())
+                    else "less"
+                )
+                return make_place_value_number_line_svg(
+                    step,
+                    bases[0],
+                    direction,
+                )
+        if skill_profile.get("kind") != "place_value_offset":
+            exact_math_svg = make_grouped_dot_math_svg(question_text)
+            if exact_math_svg:
+                return exact_math_svg
+
+    root = ET.Element(
+        "svg",
+        {"viewBox": "0 0 320 180", "width": "320", "height": "180"},
+    )
+    palette = (
+        ("#E0F2FE", "#BAE6FD", "#FDE68A", "#BBF7D0")
+        if variation % 2 == 0
+        else ("#FFF1F2", "#FBCFE8", "#C4B5FD", "#A7F3D0")
+    )
+    ET.SubElement(root, "title").text = f"{subject_label}: {topic_label}"
+    ET.SubElement(
+        root,
+        "rect",
+        {
+            "x": "3",
+            "y": "3",
+            "width": "314",
+            "height": "174",
+            "rx": "20",
+            "fill": palette[0],
+            "stroke": "#0284C7",
+            "stroke-width": "3",
+        },
+    )
+
+    def add_text(x, y, text, size=14, anchor="middle", weight="bold"):
+        element = ET.SubElement(
+            root,
+            "text",
+            {
+                "x": str(x),
+                "y": str(y),
+                "text-anchor": anchor,
+                "fill": "#0F172A",
+                "font-size": str(size),
+                "font-weight": weight,
+            },
+        )
+        element.text = text[:28]
+
+    def add_card(x, y, width, height, label, fill):
+        ET.SubElement(
+            root,
+            "rect",
+            {
+                "x": str(x),
+                "y": str(y),
+                "width": str(width),
+                "height": str(height),
+                "rx": "12",
+                "fill": fill,
+                "stroke": "#0F172A",
+                "stroke-width": "2",
+            },
+        )
+        add_text(x + width / 2, y + height / 2 + 5, label, 13)
+
+    if not isinstance(visual_data, dict) or not isinstance(
+        visual_data.get("items"), list
+    ):
+        visual_data = normalize_visual_data(
+            visual_data,
+            subject,
+            question_text,
+            skill_profile,
+            topic,
+            grade,
+            grounding_text,
+            picture_context=f"{topic} {question_text}",
+        )
+    visual_items = visual_data["items"]
+
+    def add_visual_card(x, y, width, height, item, fill):
+        ET.SubElement(
+            root,
+            "rect",
+            {
+                "x": str(x),
+                "y": str(y),
+                "width": str(width),
+                "height": str(height),
+                "rx": "10",
+                "fill": fill,
+                "stroke": "#0F172A",
+                "stroke-width": "2",
+            },
+        )
+        label = item["label"][:16]
+        content = item["text"][:20]
+        add_text(x + width / 2, y + 15, label, 9)
+        add_text(x + width / 2, y + 36, content, 12)
+
+    def add_circle(cx, cy, radius, fill, stroke="#0F172A", width=2):
+        ET.SubElement(
+            root,
+            "circle",
+            {
+                "cx": str(cx),
+                "cy": str(cy),
+                "r": str(radius),
+                "fill": fill,
+                "stroke": stroke,
+                "stroke-width": str(width),
+            },
+        )
+
+    def add_arrow(x1, y1, x2, y2, color="#7C3AED"):
+        ET.SubElement(
+            root,
+            "line",
+            {
+                "x1": str(x1),
+                "y1": str(y1),
+                "x2": str(x2),
+                "y2": str(y2),
+                "stroke": color,
+                "stroke-width": "3",
+                "stroke-linecap": "round",
+            },
+        )
+        angle = math.atan2(y2 - y1, x2 - x1)
+        base_x = x2 - 9 * math.cos(angle)
+        base_y = y2 - 9 * math.sin(angle)
+        side_x = 5 * math.sin(angle)
+        side_y = 5 * math.cos(angle)
+        polygon_points = (
+            f"{x2},{y2} {base_x + side_x},{base_y - side_y} "
+            f"{base_x - side_x},{base_y + side_y}"
+        )
+        ET.SubElement(
+            root,
+            "polygon",
+            {
+                "points": polygon_points,
+                "fill": color,
+                "stroke": color,
+                "stroke-width": "1",
+            },
+        )
+
+    add_text(160, 30, topic_label, 16)
+
+    if subject == "Math":
+        if skill_profile.get("kind") == "place_value_offset":
+            for index, label in enumerate(("HUNDREDS", "TENS", "ONES")):
+                add_card(18 + index * 98, 70, 88, 52, label, palette[index + 1])
+            offsets = sorted(skill_profile.get("offsets", {10}))
+            directions = skill_profile.get("directions", {"more", "less"})
+            direction_label = "/".join(
+                label for label in ("more", "less") if label in directions
+            )
+            add_text(
+                160,
+                151,
+                f"{'/'.join(map(str, offsets))} {direction_label}",
+                12,
+                weight="normal",
+            )
+        else:
+            numbers = [
+                value
+                for value, _, _ in extract_math_number_mentions(question_text)
+            ][:3]
+        if skill_profile.get("kind") != "place_value_offset" and numbers:
+            for index, value in enumerate(numbers):
+                add_card(20 + index * 98, 70, 82, 55, str(value), palette[index + 1])
+            add_text(160, 151, "Use the numbers in the problem", 12, weight="normal")
+        elif skill_profile.get("kind") != "place_value_offset":
+            add_card(32, 72, 256, 52, topic_label, palette[1])
+            add_text(160, 151, "Math idea", 13, weight="normal")
+    elif subject == "Spelling, Phonics & Vocabulary":
+        signals = {name for name, _ in skill_profile.get("signals", [])}
+        early_reader = grade in ("Kindergarten", "1st Grade")
+        picture_clue = visual_data.get("picture_clue", "")
+        is_sight_word = "sight word" in signals
+        if early_reader and picture_clue:
+            add_picture_clue_icon(root, picture_clue, 20, 72, 58, palette)
+
+        if is_sight_word:
+            card_x = 96 if early_reader else 44
+            add_picture_clue_icon(root, "book", 20, 72, 58, palette)
+            add_visual_card(
+                card_x,
+                72,
+                205,
+                58,
+                {
+                    "label": "Sight-word clue",
+                    "text": "Read each choice",
+                    "category": "word",
+                },
+                palette[2],
+            )
+            add_text(card_x + 102, 151, "Sight-word picture card", 12, weight="normal")
+        else:
+            blank_word = re.search(r"\b[a-z]{1,}(?:_[a-z]*)+\b", combined)
+            if blank_word:
+                tiles = [
+                    "?" if character == "_" else character
+                    for character in blank_word.group()
+                ][:6]
+            else:
+                tiles = [
+                    item["text"][:8]
+                    for item in visual_items
+                    if item["category"] in {"letter", "vowel", "consonant", "blend"}
+                ][:6]
+            if not tiles and any(name == "silent e" for name in signals):
+                tiles = ["V", "C", "V", "E"]
+            if not tiles:
+                tiles = ["SOUND", "SOUND", "SOUND"]
+            left = 104 if early_reader and picture_clue else 20
+            available_width = 300 - left
+            gap = 5
+            tile_width = min(54, (available_width - gap * (len(tiles) - 1)) / len(tiles))
+            start_x = left + (available_width - (tile_width * len(tiles) + gap * (len(tiles) - 1))) / 2
+            tile_text = ET.SubElement(
+                root,
+                "text",
+                {
+                    "y": "105",
+                    "text-anchor": "middle",
+                    "fill": "#0F172A",
+                    "font-size": "13",
+                    "font-weight": "bold",
+                },
+            )
+            for index, tile in enumerate(tiles):
+                x = start_x + index * (tile_width + gap)
+                fill = palette[2] if tile.lower() in {"a", "e", "i", "o", "u", "v"} else palette[1]
+                ET.SubElement(
+                    root,
+                    "rect",
+                    {
+                        "x": f"{x:.1f}",
+                        "y": "73",
+                        "width": f"{tile_width:.1f}",
+                        "height": "55",
+                        "rx": "8",
+                        "fill": fill,
+                        "stroke": "#0F172A",
+                        "stroke-width": "2",
+                    },
+                )
+                ET.SubElement(
+                    tile_text,
+                    "tspan",
+                    {"x": f"{x + tile_width / 2:.1f}"},
+                ).text = tile[:8]
+            add_text(160, 153, "Sound-box letter tiles", 12, weight="normal")
+    elif subject == "Grammar & Writing":
+        defaults = [
+            {"label": "Noun", "text": "who or what", "category": "noun"},
+            {"label": "Verb", "text": "action", "category": "verb"},
+            {"label": "Punctuation", "text": ".", "category": "punctuation"},
+        ]
+        cards_by_category = {
+            item["category"]: item for item in visual_items
+        }
+        items = [
+            cards_by_category.get(item["category"], item)
+            for item in defaults
+        ]
+        items.extend(
+            item for item in visual_items
+            if item["category"] == "adjective"
+        )
+        fills = {
+            "noun": "#BFDBFE",
+            "verb": "#BBF7D0",
+            "adjective": "#FBCFE8",
+            "punctuation": "#FDE68A",
+            "other": "#DDD6FE",
+        }
+        card_width = 70
+        gap = 6
+        start_x = (320 - (card_width * len(items) + gap * (len(items) - 1))) / 2
+        for index, item in enumerate(items):
+            add_visual_card(
+                start_x + index * (card_width + gap),
+                72,
+                card_width,
+                58,
+                item,
+                fills.get(item["category"], "#E0F2FE"),
+            )
+        add_text(160, 153, "Build the sentence one part at a time", 11, weight="normal")
+    elif subject == "Reading & Comprehension":
+        early_reader = grade in ("Kindergarten", "1st Grade")
+        picture_clue = visual_data.get("picture_clue", "")
+        card_x = 102 if early_reader and picture_clue else 18
+        if early_reader and picture_clue:
+            add_picture_clue_icon(root, picture_clue, 20, 72, 58, palette)
+            add_text(49, 151, picture_clue[:12].title(), 11)
+        clue_items = [
+            item for item in visual_items
+            if item["category"] in {"clue", "detail"}
+        ][:3]
+        if len(clue_items) < 2:
+            clue_items = [
+                {"label": "Text clue", "text": "Find a clue", "category": "clue"},
+                {"label": "Story detail", "text": topic_label, "category": "detail"},
+            ]
+        card_width = (302 - card_x) / min(3, len(clue_items)) - 6
+        for index, item in enumerate(clue_items):
+            add_visual_card(
+                card_x + index * (card_width + 6),
+                76,
+                card_width,
+                56,
+                item,
+                (palette[2], palette[1], palette[3])[index % 3],
+            )
+        add_text(160, 153, "Picture clue + proof from the text", 11, weight="normal")
+    elif subject == "Science":
+        science_items = visual_items[:4]
+        fills = (palette[2], palette[1], palette[3], "#C4B5FD")
+        if visual_data["kind"] == "cycle":
+            positions = (
+                ((155, 65), (245, 112), (65, 112), (155, 145))
+                if len(science_items) > 3
+                else ((160, 66), (250, 122), (70, 122), (160, 145))
+            )
+            centers = positions[:len(science_items)]
+            for index, (cx, cy) in enumerate(centers):
+                nx, ny = centers[(index + 1) % len(centers)]
+                add_arrow(cx, cy, nx, ny, "#7C3AED")
+            for index, (cx, cy) in enumerate(centers):
+                item = science_items[index]
+                add_circle(cx, cy, 27, fills[index % len(fills)])
+                add_text(cx, cy - 3, item["label"][:10], 8)
+                add_text(cx, cy + 10, item["text"][:12], 8)
+        else:
+            card_width = 84
+            gap = 15
+            start_x = (320 - (card_width * len(science_items) + gap * (len(science_items) - 1))) / 2
+            for index, item in enumerate(science_items):
+                x = start_x + index * (card_width + gap)
+                if index:
+                    add_arrow(x - 14, 103, x - 3, 103)
+                add_visual_card(x, 76, card_width, 55, item, fills[index % len(fills)])
+        add_text(160, 159, topic_label, 11, weight="normal")
+    elif subject == "Social Studies":
+        history_items = visual_items[:4]
+        fills = (palette[1], palette[2], palette[3], "#C4B5FD")
+        if visual_data["kind"] == "map_path":
+            ET.SubElement(
+                root,
+                "rect",
+                {"x": "15", "y": "54", "width": "290", "height": "105", "rx": "18", "fill": "#DCFCE7", "stroke": "#15803D", "stroke-width": "2"},
+            )
+            ET.SubElement(
+                root,
+                "polyline",
+                {"points": "40,130 95,85 155,120 220,78 280,115", "fill": "none", "stroke": "#7C3AED", "stroke-width": "5", "stroke-dasharray": "7 5", "stroke-linecap": "round"},
+            )
+            for index, item in enumerate(history_items):
+                x, y = ((40, 130), (95, 85), (155, 120), (220, 78))[
+                    index % 4
+                ]
+                add_circle(x, y, 7, fills[index % len(fills)])
+                add_text(x, y - 11, item["text"][:12], 8)
+            add_text(268, 139, history_items[-1]["text"][:10], 8)
+        else:
+            start_x = 38
+            gap = 7
+            card_width = (244 - gap * (len(history_items) - 1)) / len(history_items)
+            for index, item in enumerate(history_items):
+                x = start_x + index * (card_width + gap)
+                if index:
+                    add_arrow(x - 7, 104, x - 1, 104)
+                add_visual_card(
+                    x,
+                    77,
+                    card_width,
+                    56,
+                    item,
+                    fills[index % len(fills)],
+                )
+        add_text(160, 159, "Follow the places or events", 11, weight="normal")
+    else:
+        add_card(32, 72, 256, 52, topic_label, palette[1])
 
     return sanitize_svg(
         ET.tostring(root, encoding="unicode", short_empty_elements=True)
@@ -2577,28 +4456,129 @@ def demo_lesson_for_subject(subject, grade, interest):
         }
         home_activity = demo_subject["home_activity"]
 
+    demo_topics = {
+        "Math": ("Counting on with addition", "single-digit addition"),
+        "Reading & Comprehension": ("Rabbit story clues", "sequence and text details"),
+        "Grammar & Writing": ("Word jobs in a sentence", "noun verb adjective identification"),
+        "Spelling, Phonics & Vocabulary": ("Letter sounds and word patterns", "phonics and sight words"),
+        "Science": ("Cause and effect in a home test", "cause and effect"),
+        "Social Studies": ("Events on a community timeline", "timeline sequence"),
+    }
+    demo_topic, demo_skill = demo_topics[actual_subject]
+    demo_analysis = {
+        "topic": demo_topic,
+        "core_skill": demo_skill,
+        "difficulty_level": grade,
+        "format": "concept",
+    }
+    demo_profile = infer_homework_skill_profile(
+        "",
+        demo_analysis,
+        actual_subject,
+    )
     questions = [
         demo_question_guidance(question, grade, interest, actual_subject)
         for question in questions
     ]
-    visual_diagram["illustration_svg"] = demo_illustration_svg(
+    visual_context = " ".join(
+        [visual_diagram["title"]]
+        + [
+            item["text"]
+            for item in visual_diagram["items"]
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+        ]
+    )
+    picture_source_context = (
+        f"{demo_topic} {demo_explanation_for_subject(grade, actual_subject)} "
+        f"{visual_context}"
+    )
+    visual_diagram["visual_data"] = normalize_visual_data(
+        visual_diagram,
         actual_subject,
-        interest,
-        visual_diagram["title"],
+        visual_context,
+        demo_profile,
+        demo_topic,
+        grade,
+        demo_explanation_for_subject(grade, actual_subject),
+        picture_context=picture_source_context,
+    )
+    visual_diagram["illustration_svg"] = make_subject_specific_svg(
+        actual_subject,
+        visual_context,
+        demo_profile,
+        demo_topic,
+        visual_data=visual_diagram["visual_data"],
+        grade=grade,
+        grounding_text=demo_explanation_for_subject(grade, actual_subject),
     )
     for index, question in enumerate(questions):
-        question["illustration_svg"] = demo_illustration_svg(
+        question_context = " ".join(
+            [question["question"]]
+            + [option for option in question.get("options", []) if isinstance(option, str)]
+        )
+        svg_question_context = question["question"]
+        answer_index = question.get("correct_index", -1)
+        if isinstance(answer_index, int) and 0 <= answer_index < len(
+            question.get("options", [])
+        ):
+            visual_grounding = (
+                f"{demo_topic} {question_context} "
+                f"{question['options'][answer_index]}"
+            )
+        else:
+            visual_grounding = f"{demo_topic} {question_context}"
+        question["visual_data"] = normalize_visual_data(
+            question.get("visual_data"),
             actual_subject,
-            interest,
-            question["question"],
+            svg_question_context,
+            demo_profile,
+            demo_topic,
+            grade,
+            visual_grounding,
+            question["options"][answer_index]
+            if isinstance(answer_index, int)
+            and 0 <= answer_index < len(question.get("options", []))
+            else "",
+            picture_context=(
+                f"{picture_source_context} {question['question']}"
+            ),
+        )
+        question["illustration_svg"] = make_subject_specific_svg(
+            actual_subject,
+            svg_question_context,
+            demo_profile,
+            demo_topic,
             index + 1,
+            visual_data=question["visual_data"],
+            grade=grade,
+            grounding_text=visual_grounding,
         )
     for index, problem in enumerate(worksheet_problems):
-        problem["illustration_svg"] = demo_illustration_svg(
+        worksheet_grounding = (
+            f"{demo_topic} {problem['question']} {problem['answer']}"
+        )
+        problem["visual_data"] = normalize_visual_data(
+            problem.get("visual_data"),
             actual_subject,
-            interest,
             problem["question"],
+            demo_profile,
+            demo_topic,
+            grade,
+            worksheet_grounding,
+            problem["answer"],
+            picture_context=(
+                f"{picture_source_context} {problem['question']}"
+            ),
+        )
+        problem["illustration_svg"] = make_subject_specific_svg(
+            actual_subject,
+            problem["question"],
+            demo_profile,
+            demo_topic,
             index + 4,
+            visual_data=problem["visual_data"],
+            grade=grade,
+            grounding_text=worksheet_grounding,
         )
 
     return {
@@ -3761,7 +5741,7 @@ if submitted:
                         contents,
                         grade,
                         selected_subject,
-                        child_interest,
+                        homework_details,
                     )
                 except errors.APIError as exc:
                     st.error(f"Gemini couldn't create the lesson: {exc}")
