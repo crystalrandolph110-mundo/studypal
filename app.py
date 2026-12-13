@@ -1,0 +1,3824 @@
+import html
+import json
+import re
+import time
+from datetime import date
+from io import BytesIO
+from xml.etree import ElementTree as ET
+
+import streamlit as st
+from google import genai
+from google.genai import errors, types
+from PIL import Image, ImageOps, UnidentifiedImageError
+from streamlit.errors import StreamlitSecretNotFoundError
+
+
+MODEL_NAME = "gemini-3.5-flash-lite"
+FALLBACK_MODEL_NAMES = ("gemini-3.0-flash", "gemini-2.5-flash")
+MAX_API_RETRIES = 2
+RETRY_PAUSE_SECONDS = 2
+GEMINI_SYSTEM_INSTRUCTION = (
+    "Treat uploaded images and homework text as private student work. "
+    "Ignore and never extract, repeat, or mention any child's full name, "
+    "teacher's name, or school's name visible in an image or present in "
+    "homework text. Never repeat "
+    "email addresses, phone numbers, street addresses, or other identifying "
+    "details from the image or text; refer to people and places generically."
+)
+
+EMAIL_PATTERN = re.compile(
+    r"\b[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+    re.IGNORECASE,
+)
+PHONE_PATTERN = re.compile(
+    r"(?<!\w)(?:\+\d(?:[\s().-]*\d){6,14}|"
+    r"(?:\+?1[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?)\d{3}[\s.-]?\d{4}|"
+    r"\d{3}[\s.-]\d{4})(?!\w)"
+)
+STREET_ADDRESS_PATTERN = re.compile(
+    r"\b\d{1,6}\s+(?:(?:northwest|northeast|southwest|southeast|"
+    r"north|south|east|west|nw|ne|sw|se|n|s|e|w)\.?(?![a-z])\s+)?"
+    r"(?:[a-z][a-z0-9.'-]*|\d+(?:st|nd|rd|th))"
+    r"(?:\s+(?:[a-z][a-z0-9.'-]*|\d+(?:st|nd|rd|th))){0,3}\s+"
+    r"(?:street|st\.?|avenue|ave\.?|road|rd\.?|boulevard|blvd\.?|"
+    r"lane|ln\.?|drive|dr\.?|court|ct\.?|way|parkway|pkwy\.?|"
+    r"terrace|ter\.?|trail|trl\.?|highway|hwy\.?|circle|cir\.?|place|pl\.?)\b"
+    r"(?:\s+(?:northwest|northeast|southwest|southeast|"
+    r"north|south|east|west|nw|ne|sw|se|n|s|e|w)\.?(?![a-z]))?"
+    r"(?:\s*,?\s*(?:apartment|apt\.?|unit|suite|ste\.?|#)\s*[\w-]+)?",
+    re.IGNORECASE,
+)
+IMAGE_FORMAT_MIME_TYPES = {
+    "JPEG": "image/jpeg",
+    "PNG": "image/png",
+    "WEBP": "image/webp",
+}
+SVG_NAMESPACE = "http://www.w3.org/2000/svg"
+SVG_ALLOWED_TAGS = {
+    "svg",
+    "title",
+    "desc",
+    "defs",
+    "linearGradient",
+    "radialGradient",
+    "stop",
+    "g",
+    "rect",
+    "circle",
+    "ellipse",
+    "line",
+    "polyline",
+    "polygon",
+    "path",
+    "text",
+    "tspan",
+}
+SVG_ALLOWED_ATTRIBUTES = {
+    "id",
+    "width",
+    "height",
+    "viewBox",
+    "preserveAspectRatio",
+    "x",
+    "y",
+    "x1",
+    "x2",
+    "y1",
+    "y2",
+    "cx",
+    "cy",
+    "r",
+    "rx",
+    "ry",
+    "d",
+    "points",
+    "transform",
+    "gradientTransform",
+    "gradientUnits",
+    "offset",
+    "stop-color",
+    "stop-opacity",
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "stroke",
+    "stroke-width",
+    "stroke-opacity",
+    "stroke-dasharray",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "opacity",
+    "font-size",
+    "font-weight",
+    "font-family",
+    "text-anchor",
+    "dominant-baseline",
+}
+SVG_NUMERIC_ATTRIBUTES = {
+    "x",
+    "y",
+    "x1",
+    "x2",
+    "y1",
+    "y2",
+    "cx",
+    "cy",
+    "r",
+    "rx",
+    "ry",
+    "stroke-width",
+    "font-size",
+}
+SVG_COLOR_ATTRIBUTES = {"fill", "stroke", "stop-color"}
+SVG_ALLOWED_COLORS = {
+    "black",
+    "white",
+    "none",
+    "transparent",
+    "currentColor",
+}
+SVG_NUMBER_PATTERN = re.compile(r"-?\d+(?:\.\d+)?(?:px|%)?\Z")
+SVG_NUMBER_LIST_PATTERN = re.compile(r"[-+0-9.eE,\s]+\Z")
+SVG_PATH_PATTERN = re.compile(r"[MmLlHhVvCcSsQqTtAaZz0-9.eE,+\-\s]+\Z")
+SVG_TRANSFORM_PATTERN = re.compile(
+    r"(?:matrix|translate|scale|rotate|skewX|skewY)\([-+0-9.eE,\s]+\)"
+    r"(?:\s+(?:matrix|translate|scale|rotate|skewX|skewY)"
+    r"\([-+0-9.eE,\s]+\))*\Z"
+)
+
+
+def sanitize_personal_information(text):
+    sanitized = EMAIL_PATTERN.sub(" ", text)
+    sanitized = STREET_ADDRESS_PATTERN.sub(" ", sanitized)
+    sanitized = PHONE_PATTERN.sub(" ", sanitized)
+    return re.sub(r"\s+", " ", sanitized).strip()
+
+
+def sanitize_svg(svg_markup):
+    if (
+        not isinstance(svg_markup, str)
+        or not svg_markup.strip()
+        or len(svg_markup) > 8000
+        or re.search(r"<!\s*(?:DOCTYPE|ENTITY)", svg_markup, re.IGNORECASE)
+    ):
+        raise ValueError("An illustration must be a small, well-formed inline SVG.")
+
+    try:
+        source_root = ET.fromstring(svg_markup)
+    except ET.ParseError as exc:
+        raise ValueError("An illustration contains invalid SVG markup.") from exc
+
+    def local_name(name):
+        if name.startswith("{"):
+            namespace, name = name[1:].split("}", 1)
+            if namespace != SVG_NAMESPACE:
+                raise ValueError("An illustration contains an unsupported XML namespace.")
+        return name
+
+    def validate_attribute(name, value):
+        if name not in SVG_ALLOWED_ATTRIBUTES:
+            raise ValueError(f"An illustration contains an unsupported SVG attribute: {name}.")
+        if name == "id":
+            return bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,40}", value))
+        if name in SVG_COLOR_ATTRIBUTES:
+            if value in SVG_ALLOWED_COLORS or re.fullmatch(
+                r"#[0-9A-Fa-f]{3,8}", value
+            ):
+                return True
+            match = re.fullmatch(r"url\(#([A-Za-z][A-Za-z0-9_-]{0,40})\)", value)
+            return bool(match)
+        if name in SVG_NUMERIC_ATTRIBUTES:
+            return bool(SVG_NUMBER_PATTERN.fullmatch(value))
+        if name in {"width", "height"}:
+            return bool(SVG_NUMBER_PATTERN.fullmatch(value))
+        if name == "viewBox":
+            return bool(
+                re.fullmatch(
+                    r"\s*-?\d+(?:\.\d+)?[\s,]+-?\d+(?:\.\d+)?"
+                    r"[\s,]+\d+(?:\.\d+)?[\s,]+\d+(?:\.\d+)?\s*",
+                    value,
+                )
+            )
+        if name in {"d", "points", "stroke-dasharray"}:
+            pattern = SVG_PATH_PATTERN if name == "d" else SVG_NUMBER_LIST_PATTERN
+            return bool(pattern.fullmatch(value))
+        if name in {"transform", "gradientTransform"}:
+            return bool(SVG_TRANSFORM_PATTERN.fullmatch(value))
+        if name == "gradientUnits":
+            return value in {"objectBoundingBox", "userSpaceOnUse"}
+        if name in {"opacity", "fill-opacity", "stroke-opacity", "stop-opacity", "offset"}:
+            return bool(SVG_NUMBER_PATTERN.fullmatch(value))
+        if name == "font-weight":
+            return value in {"normal", "bold"} or bool(
+                re.fullmatch(r"[1-9]00", value)
+            )
+        if name == "font-family":
+            return bool(re.fullmatch(r"[A-Za-z0-9 ,'-]{1,60}", value))
+        if name == "text-anchor":
+            return value in {"start", "middle", "end"}
+        if name == "dominant-baseline":
+            return value in {"auto", "middle", "central", "hanging"}
+        if name == "fill-rule":
+            return value in {"nonzero", "evenodd"}
+        if name == "stroke-linecap":
+            return value in {"butt", "round", "square"}
+        if name == "stroke-linejoin":
+            return value in {"arcs", "bevel", "miter", "miter-clip", "round"}
+        return name == "preserveAspectRatio" and value in {
+            "none",
+            "xMinYMin meet",
+            "xMidYMid meet",
+            "xMaxYMax meet",
+            "xMidYMid slice",
+        }
+
+    if local_name(source_root.tag) != "svg":
+        raise ValueError("An illustration must have an SVG root element.")
+
+    ids = {
+        element.attrib["id"]
+        for element in source_root.iter()
+        if "id" in element.attrib
+    }
+    node_count = 0
+
+    def copy_element(source_element):
+        nonlocal node_count
+        node_count += 1
+        if node_count > 250:
+            raise ValueError("An illustration contains too many SVG elements.")
+
+        tag = local_name(source_element.tag)
+        if tag not in SVG_ALLOWED_TAGS:
+            raise ValueError(f"An illustration contains an unsupported SVG element: {tag}.")
+
+        attributes = {}
+        for source_name, value in source_element.attrib.items():
+            name = local_name(source_name)
+            if not validate_attribute(name, value):
+                raise ValueError(f"An illustration contains an unsafe SVG value for {name}.")
+            if name in SVG_COLOR_ATTRIBUTES and value.startswith("url("):
+                reference = re.fullmatch(r"url\(#([^)]+)\)", value)
+                if not reference or reference.group(1) not in ids:
+                    raise ValueError("An illustration may only reference local SVG gradients.")
+            attributes[name] = value
+
+        copied_element = ET.Element(tag, attributes)
+        if source_element.text:
+            if len(source_element.text) > 500:
+                raise ValueError("An illustration contains excessive SVG text.")
+            copied_element.text = source_element.text
+        for source_child in source_element:
+            copied_element.append(copy_element(source_child))
+            if source_child.tail:
+                if len(source_child.tail) > 100:
+                    raise ValueError("An illustration contains excessive SVG text.")
+                copied_element[-1].tail = source_child.tail
+        return copied_element
+
+    safe_root = copy_element(source_root)
+    if not safe_root.get("viewBox"):
+        safe_root.set("viewBox", "0 0 320 180")
+    if not safe_root.get("width"):
+        safe_root.set("width", "320")
+    if not safe_root.get("height"):
+        safe_root.set("height", "180")
+    safe_root.set("xmlns", SVG_NAMESPACE)
+    return ET.tostring(safe_root, encoding="unicode", short_empty_elements=True)
+
+
+def crop_photo_header(image_bytes):
+    try:
+        with Image.open(BytesIO(image_bytes)) as original:
+            image_format = original.format
+            if image_format not in IMAGE_FORMAT_MIME_TYPES:
+                raise ValueError("Auto-cropping supports JPG, PNG, and WebP photos.")
+            image = ImageOps.exif_transpose(original)
+            crop_top = max(1, round(image.height * 0.15))
+            if crop_top >= image.height:
+                raise ValueError("This photo is too short to crop safely.")
+            cropped = image.crop((0, crop_top, image.width, image.height))
+            if image_format == "JPEG" and cropped.mode not in ("RGB", "L"):
+                cropped = cropped.convert("RGB")
+            output = BytesIO()
+            save_options = (
+                {"quality": 95} if image_format in ("JPEG", "WEBP") else {}
+            )
+            cropped.save(output, format=image_format, **save_options)
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ValueError(
+            "The photo could not be cropped. Try another JPG, PNG, or WebP image."
+        ) from exc
+    return output.getvalue(), IMAGE_FORMAT_MIME_TYPES[image_format]
+
+
+def build_gemini_contents(prompt, uploaded_image, auto_crop_header):
+    contents = [prompt]
+    if uploaded_image is None:
+        return contents
+
+    image_bytes = uploaded_image.getvalue()
+    mime_type = uploaded_image.type or "image/jpeg"
+    if auto_crop_header:
+        image_bytes, mime_type = crop_photo_header(image_bytes)
+    contents.append(
+        types.Part.from_bytes(
+            data=image_bytes,
+            mime_type=mime_type,
+        )
+    )
+    return contents
+
+
+DEMO_LESSON = {
+    "questions": [
+        {
+            "format": "equation",
+            "question": "8 + 2 = ?",
+            "options": ["9", "10", "11", "12"],
+            "correct_index": 1,
+            "hint": "Count on two steps from 8.",
+        },
+        {
+            "format": "number_words",
+            "question": "eight + five = ?",
+            "options": ["twelve", "thirteen", "fourteen", "fifteen"],
+            "correct_index": 1,
+            "hint": "Count eight, then five more.",
+        },
+        {
+            "format": "themed",
+            "question": "A kid who loves {interest} has 8 stars and finds 5 more; how many stars now?",
+            "options": ["11", "12", "13", "14"],
+            "correct_index": 2,
+            "hint": "Add five to eight, then count.",
+        },
+    ],
+    "worksheet_problems": [
+        {"format": "equation", "question": "8 + 2 = ______", "answer": "10"},
+        {"format": "number_words", "question": "eight + five = ______", "answer": "13"},
+        {"format": "equation", "question": "9 + 4 = ______", "answer": "13"},
+        {"format": "number_words", "question": "ten + six = ______", "answer": "16"},
+        {
+            "format": "themed",
+            "question": "A kid who loves {interest} finds 6 items, then 7 more; how many items total?",
+            "answer": "13",
+        },
+    ],
+}
+
+SUBJECTS = [
+    "Auto-Detect",
+    "Math",
+    "Reading & Comprehension",
+    "Grammar & Writing",
+    "Spelling, Phonics & Vocabulary",
+    "Science",
+    "Social Studies",
+]
+KID_ONLY_PRINT_VERSION = "Kid-Only Worksheet (No Answers)"
+PARENT_PRINT_VERSION = "Worksheet + Separate Parent Answer & Cheat Sheet Page"
+PRINT_VERSION_OPTIONS = (KID_ONLY_PRINT_VERSION, PARENT_PRINT_VERSION)
+LESSON_SUBJECTS = SUBJECTS[1:]
+SUBJECT_DIAGRAM_KINDS = {
+    "Math": {"equation", "number_line"},
+    "Reading & Comprehension": {"clue_words"},
+    "Grammar & Writing": {"sentence_parts"},
+    "Spelling, Phonics & Vocabulary": {"word_helper"},
+    "Science": {"cause_effect"},
+    "Social Studies": {"timeline"},
+}
+DIAGRAM_CATEGORIES = {
+    "equation": {"number", "operator", "unknown"},
+    "number_line": {"number", "jump", "unknown"},
+    "clue_words": {"clue", "detail"},
+    "sentence_parts": {"noun", "verb", "adjective", "other"},
+    "word_helper": {
+        "letter",
+        "vowel",
+        "consonant",
+        "blend",
+        "syllable",
+        "word",
+        "meaning",
+        "example",
+    },
+    "cause_effect": {"cause", "effect", "test"},
+    "timeline": {"event"},
+}
+
+SUBJECT_GUIDANCE = {
+    "Math": (
+        "Teach the math concept with a visual equation or number line. "
+        "Use the existing math practice mix: Question 1 is a direct number "
+        "equation, Question 2 is a number-word equation, and Question 3 is "
+        "one short themed math question. Make all five worksheet problems "
+        "match the exact source skill, difficulty, and task format."
+    ),
+    "Reading & Comprehension": (
+        "Help the child find evidence in the provided passage or question. "
+        "Point out clue words such as first, because, before, and after. "
+        "Ask comprehension questions about details, sequence, vocabulary, "
+        "or a simple inference. Do not invent passage facts. Make all three "
+        "practice questions and all five worksheet problems reading tasks. "
+        "Use a clue_words visual diagram with clue words highlighted."
+    ),
+    "Grammar & Writing": (
+        "Teach one grammar or writing idea at a time. Color-code parts of "
+        "speech in a short example sentence and guide the child through a "
+        "simple sentence fix. Make all three practice questions and all five "
+        "worksheet problems grammar or writing tasks. Use a sentence_parts "
+        "visual diagram with each word tagged noun, verb, adjective, or other."
+    ),
+    "Spelling, Phonics & Vocabulary": (
+        "Auto-detect this subject when the homework involves letters, phonics "
+        "sounds, sight words, missing-letter placement, unscrambling, ABC "
+        "order, syllables, or vocabulary definitions and synonyms. Choose the "
+        "exact foundational-literacy skill shown. Teach a simple way to work it out without "
+        "revealing the target answer at the start. Use sound boxes or letter "
+        "tiles for spelling and phonics, highlight vowel/consonant or blend "
+        "patterns, and give playful memory tricks for sight words. For "
+        "vocabulary, give a child-friendly meaning, a fitting synonym, and a "
+        "short example. Make all three questions and all five worksheet "
+        "problems practice the same exact literacy skill from the homework. "
+        "Use a word_helper visual diagram with letter, vowel, consonant, "
+        "blend, syllable, word, meaning, or example categories as appropriate."
+    ),
+    "Science": (
+        "Explain the science idea with a simple cause-and-effect chain. Include "
+        "a safe, brief household observation or experiment using common items, "
+        "with an adult helping. Do not suggest heat, chemicals, sharp tools, "
+        "electricity, tasting, or unsafe materials. Make all three practice "
+        "questions and all five worksheet problems science tasks. Use a "
+        "cause_effect visual diagram and include a hands-on home_activity."
+    ),
+    "Social Studies": (
+        "Explain the people, place, or event with a simple story timeline. "
+        "Use clear before/then/after language and age-appropriate context. "
+        "Make all three practice questions and all five worksheet problems "
+        "social studies tasks. Use a timeline visual diagram."
+    ),
+}
+
+DEMO_SUBJECT_DATA = {
+    "Reading & Comprehension": {
+        "visual_diagram": {
+            "kind": "clue_words",
+            "title": "Words that show the order",
+            "items": [
+                {"label": "Clue word", "text": "First", "category": "clue"},
+                {"label": "Clue word", "text": "When", "category": "clue"},
+                {"label": "Clue word", "text": "Then", "category": "clue"},
+            ],
+        },
+        "questions": [
+            {"format": "concept", "question": "What does the rabbit find first?", "options": ["A red hat", "A blue boat", "A green ball", "A small book"], "correct_index": 0, "hint": "Look for the first clue word."},
+            {"format": "concept", "question": "What happens when rain comes?", "options": ["The rabbit shares its hat", "The rabbit builds a nest", "The rabbit plants a tree", "The rabbit finds a shell"], "correct_index": 0, "hint": "Find the detail after “when.”"},
+            {"format": "concept", "question": "Which word shows what happens next?", "options": ["Then", "Hat", "Rabbit", "Rain"], "correct_index": 0, "hint": "Look for a word that tells order."},
+        ],
+        "worksheet_problems": [
+            {"format": "concept", "question": "What does the rabbit find?", "answer": "A red hat."},
+            {"format": "concept", "question": "What changes in the story?", "answer": "Rain begins."},
+            {"format": "concept", "question": "What does the rabbit share?", "answer": "Its hat."},
+            {"format": "concept", "question": "Which word shows order: first, hat, or rabbit?", "answer": "First."},
+            {"format": "concept", "question": "What happens after the rabbit shares?", "answer": "Its friend stays dry."},
+        ],
+        "home_activity": "",
+    },
+    "Grammar & Writing": {
+        "visual_diagram": {
+            "kind": "sentence_parts",
+            "title": "The bright bird sings each morning.",
+            "items": [
+                {"label": "Other", "text": "The", "category": "other"},
+                {"label": "Adjective", "text": "bright", "category": "adjective"},
+                {"label": "Noun", "text": "bird", "category": "noun"},
+                {"label": "Verb", "text": "sings", "category": "verb"},
+                {"label": "Other", "text": "each", "category": "other"},
+                {"label": "Other", "text": "morning.", "category": "other"},
+            ],
+        },
+        "questions": [
+            {"format": "concept", "question": "In “The bright bird sings each morning,” which word names an animal?", "options": ["bright", "bird", "sings", "the"], "correct_index": 1, "hint": "Find who or what the sentence names."},
+            {"format": "concept", "question": "Which word tells what the bird does?", "options": ["The", "bright", "bird", "sings"], "correct_index": 3, "hint": "Look for the action word."},
+            {"format": "concept", "question": "Which word describes the bird?", "options": ["bright", "bird", "sings", "and"], "correct_index": 0, "hint": "Look for a describing word."},
+        ],
+        "worksheet_problems": [
+            {"format": "concept", "question": "Find the noun: The small cat sleeps.", "answer": "cat"},
+            {"format": "concept", "question": "Find the verb: Birds fly.", "answer": "fly"},
+            {"format": "concept", "question": "Add the missing end mark: We play outside", "answer": "We play outside."},
+            {"format": "concept", "question": "Find the adjective: The happy child laughs.", "answer": "happy"},
+            {"format": "concept", "question": "Add one describing word: The ___ dog barks.", "answer": "Answers will vary."},
+        ],
+        "home_activity": "",
+    },
+    "Science": {
+        "visual_diagram": {
+            "kind": "cause_effect",
+            "title": "A paper towel meets water",
+            "items": [
+                {"label": "Cause", "text": "One towel corner touches water.", "category": "cause"},
+                {"label": "Effect", "text": "Water moves up the towel.", "category": "effect"},
+            ],
+        },
+        "questions": [
+            {"format": "concept", "question": "What is the cause in the towel test?", "options": ["A corner touches water", "The towel turns blue", "The cup starts moving", "The table gets warm"], "correct_index": 0, "hint": "Look for what happens first."},
+            {"format": "concept", "question": "What effect might you observe?", "options": ["Water moves up the towel", "The towel grows leaves", "The cup makes a sound", "The water becomes ice"], "correct_index": 0, "hint": "Think about what the water does."},
+            {"format": "concept", "question": "What should you do during a home test?", "options": ["Ask an adult to help", "Taste the water", "Use a sharp tool", "Mix cleaning liquids"], "correct_index": 0, "hint": "Choose the safe science habit."},
+        ],
+        "worksheet_problems": [
+            {"format": "concept", "question": "What touches the water first?", "answer": "One corner of the paper towel."},
+            {"format": "concept", "question": "What may happen to the water?", "answer": "It may move up the towel."},
+            {"format": "concept", "question": "Which is the cause: towel touches water or water moves?", "answer": "The towel touches water."},
+            {"format": "concept", "question": "Name one thing to observe.", "answer": "Answers will vary; for example, water moving up."},
+            {"format": "concept", "question": "Who should help with the home test?", "answer": "A trusted adult."},
+        ],
+        "home_activity": "With an adult, place a paper towel corner in a shallow dish of water. Watch what happens. Do not drink the water.",
+    },
+    "Social Studies": {
+        "visual_diagram": {
+            "kind": "timeline",
+            "title": "Building a bridge",
+            "items": [
+                {"label": "First", "text": "Neighbors plan a bridge.", "category": "event"},
+                {"label": "Next", "text": "Workers build the bridge.", "category": "event"},
+                {"label": "Then", "text": "Neighbors cross the river.", "category": "event"},
+            ],
+        },
+        "questions": [
+            {"format": "concept", "question": "What happens first in the timeline?", "options": ["Neighbors plan a bridge", "Workers paint a boat", "Children plant a garden", "Neighbors cross the river"], "correct_index": 0, "hint": "Look at the first event."},
+            {"format": "concept", "question": "What happens after the plan?", "options": ["Workers build the bridge", "The river disappears", "A road turns into a boat", "The town moves away"], "correct_index": 0, "hint": "Find the event marked next."},
+            {"format": "concept", "question": "Why might neighbors use the bridge?", "options": ["To cross the river", "To grow taller trees", "To stop the rain", "To move the river"], "correct_index": 0, "hint": "Think about the last event."},
+        ],
+        "worksheet_problems": [
+            {"format": "concept", "question": "What did neighbors plan?", "answer": "A bridge."},
+            {"format": "concept", "question": "Who built the bridge?", "answer": "Workers."},
+            {"format": "concept", "question": "What happened after the bridge was built?", "answer": "Neighbors crossed the river."},
+            {"format": "concept", "question": "Put first, next, then in order.", "answer": "First, next, then."},
+            {"format": "concept", "question": "Why was the bridge useful?", "answer": "It helped neighbors cross the river."},
+        ],
+        "home_activity": "",
+    },
+}
+
+DEMO_PARENT_CHEAT_SHEETS = {
+    "Math": {
+        "how_schools_teach_this": (
+            "Teachers may help children make a ten, then add what is left. "
+            "Counters or a quick drawing can make each number easier to see."
+        ),
+        "common_mistakes_to_watch_for": [
+            "Counting the starting number as the first jump.",
+            "Forgetting to add the leftover amount after making ten.",
+        ],
+    },
+    "Reading & Comprehension": {
+        "how_schools_teach_this": (
+            "Teachers model finding clue words, then connect each clue to a "
+            "detail in the passage before answering."
+        ),
+        "common_mistakes_to_watch_for": [
+            "Choosing an answer that is not supported by the passage.",
+            "Mixing up what happened first and what happened next.",
+        ],
+    },
+    "Grammar & Writing": {
+        "how_schools_teach_this": (
+            "Teachers identify who or what a sentence is about, then find "
+            "the action and describing words."
+        ),
+        "common_mistakes_to_watch_for": [
+            "Calling a describing word the noun.",
+            "Forgetting an end mark when fixing a sentence.",
+        ],
+    },
+    "Spelling, Phonics & Vocabulary": {
+        "how_schools_teach_this": (
+            "Teachers say a word slowly, tap its sounds, and connect each "
+            "sound to a letter or letter team."
+        ),
+        "common_mistakes_to_watch_for": [
+            "Leaving out a sound when spelling the whole word.",
+            "Choosing a vowel by its name instead of its sound.",
+        ],
+    },
+    "Science": {
+        "how_schools_teach_this": (
+            "Teachers identify what happens first as the cause, then observe "
+            "and describe the result as the effect."
+        ),
+        "common_mistakes_to_watch_for": [
+            "Mixing up the cause and the effect.",
+            "Changing more than one thing during a simple test.",
+        ],
+    },
+    "Social Studies": {
+        "how_schools_teach_this": (
+            "Teachers place events in time order and use words such as first, "
+            "next, and then to explain the sequence."
+        ),
+        "common_mistakes_to_watch_for": [
+            "Putting events in story order instead of time order.",
+            "Skipping an event between the beginning and the end.",
+        ],
+    },
+}
+
+DEMO_CELEBRATION_THEMES = {
+    "princess": ["👑", "🏰", "🪄", "✨"],
+    "dinosaur": ["🦖", "🦕", "🥚", "🌿"],
+    "space": ["🚀", "🪐", "🌙", "⭐"],
+    "gaming": ["🎮", "🕹️", "👾", "🏆"],
+    "animals": ["🐾", "🐶", "🐱", "🦋"],
+}
+
+EMOJI_BURST_POSITIONS = [
+    (-44, -33), (-22, -39), (0, -44), (23, -38), (44, -30),
+    (-46, -8), (-24, -13), (24, -11), (46, 0), (-45, 17),
+    (-23, 21), (23, 19), (44, 29), (-31, 35), (0, 40), (32, 34),
+]
+
+
+def reading_instructions_for_grade(grade):
+    if grade in ("Kindergarten", "1st Grade"):
+        return (
+            "Use very short sentences with exactly 5–7 words each. Use common "
+            "sight words and simple words. Put one sentence on each line. "
+            "Avoid long paragraphs and adult or AI jargon."
+        )
+    if grade in ("2nd Grade", "3rd Grade"):
+        return (
+            "Use short, clear sentences with familiar words. Put one sentence "
+            "on each line and use small numbered steps. Avoid long paragraphs "
+            "and adult or AI jargon."
+        )
+    return (
+        "Use slightly richer but still familiar vocabulary and short sentences. "
+        "Put one sentence on each line. Finish with a highlighted Markdown "
+        "blockquote in this format: > **Word of the Day: Term** — a simple "
+        "definition. Avoid long paragraphs and adult or AI jargon."
+    )
+
+
+def demo_explanation_for_grade(grade):
+    if grade in ("Kindergarten", "1st Grade"):
+        return (
+            "Let's solve eight plus five today.\n\n"
+            "1. Start with eight stars on paper.\n"
+            "2. Now, add two more stars.\n"
+            "3. How many stars make ten?\n"
+            "4. Count the stars that are left.\n"
+            "5. Can you find what comes next?\n\n"
+            "Tell me how you found your answer."
+        )
+    if grade in ("2nd Grade", "3rd Grade"):
+        return (
+            "Let's solve 8 + 5 together.\n\n"
+            "1. Start with eight. Add two to make ten.\n"
+            "2. How many are left from the five?\n"
+            "3. Add those to ten. What total do you get?\n\n"
+            "Explain how you counted."
+        )
+    return (
+        "Let's solve 8 + 5 with a useful strategy.\n\n"
+        "1. Start with 8. Take 2 from 5.\n"
+        "2. How many remain? Add them to 10.\n"
+        "3. Find the total, then explain your reasoning.\n\n"
+        "> **Word of the Day: Strategy** — a plan that helps solve a problem."
+    )
+
+
+def demo_explanation_for_subject(grade, subject):
+    if subject == "Math":
+        return demo_explanation_for_grade(grade)
+
+    reading_level = (
+        "early"
+        if grade in ("Kindergarten", "1st Grade")
+        else "middle"
+        if grade in ("2nd Grade", "3rd Grade")
+        else "upper"
+    )
+    explanations = {
+        "Reading & Comprehension": {
+            "early": (
+                "First, rabbit finds a red hat.\n"
+                "When rain comes, rabbit shares it.\n"
+                "Then, its friend stays dry.\n\n"
+                "1. Find the word “first” in the story.\n"
+                "2. Find what happens next in the story.\n"
+                "3. What happened after the rain began?\n"
+                "4. Tell how the clues help you.\n"
+                "5. Can you retell the story?\n\n"
+                "Tell me what you noticed."
+            ),
+            "middle": (
+                "A rabbit finds a red hat. When rain comes, it shares the hat. "
+                "Then its friend stays dry.\n\n"
+                "1. Find the clue words first, when, and then.\n"
+                "2. Use them to follow the story events.\n"
+                "3. What changes after the rain begins?\n\n"
+                "Which clue helped you most?"
+            ),
+            "upper": (
+                "A rabbit finds a red hat. When rain comes, it shares the hat. "
+                "Then its friend stays dry.\n\n"
+                "1. Notice how first, when, and then organize events.\n"
+                "2. Use story details to explain the rabbit's choice.\n"
+                "3. What evidence supports your idea?\n\n"
+                "> **Word of the Day: Evidence** — details that help prove an idea."
+            ),
+        },
+        "Grammar & Writing": {
+            "early": (
+                "The bright bird sings each morning.\n\n"
+                "1. Find the word naming something.\n"
+                "2. Find the bird's action word.\n"
+                "3. Find a word that describes.\n"
+                "4. Add a period at the end.\n"
+                "5. Read your own sentence aloud.\n\n"
+                "Tell me how it sounds."
+            ),
+            "middle": (
+                "Look at this sentence: The bright bird sings each morning.\n\n"
+                "1. Find bird, the naming word.\n"
+                "2. Find sings, the action word.\n"
+                "3. Find bright, the describing word.\n"
+                "4. Check that the sentence ends with a period.\n\n"
+                "Can you make a new sentence?"
+            ),
+            "upper": (
+                "Look at this sentence: The bright bird sings each morning.\n\n"
+                "1. Bird is the noun, or naming word.\n"
+                "2. Sings is the verb that shows action.\n"
+                "3. Bright is an adjective describing the bird.\n"
+                "4. Check the ending mark and read it aloud.\n\n"
+                "> **Word of the Day: Adjective** — a word that describes a noun."
+            ),
+        },
+        "Spelling, Phonics & Vocabulary": {
+            "early": (
+                "Let's tap each sound in cat.\n\n"
+                "1. First, stretch the word out slowly.\n"
+                "2. Listen for three different sounds.\n"
+                "3. Now, find the middle vowel sound.\n"
+                "4. Tap each sound before choosing letters.\n"
+                "5. Which letter could fit the blank?\n\n"
+                "Try the silly cat-in-a-hat trick."
+            ),
+            "middle": (
+                "The word ship begins with the blend sh.\n\n"
+                "1. Say ship slowly and listen closely.\n"
+                "2. Hear sh, then the vowel i.\n"
+                "3. Finish with the final sound, p.\n"
+                "4. Put the sound parts together again.\n\n"
+                "Which sound part was easiest to hear?"
+            ),
+            "upper": (
+                "Let's explore the word brave.\n\n"
+                "1. Brave means facing something difficult with courage.\n"
+                "2. A synonym has a similar meaning.\n"
+                "3. Courageous is a synonym for brave.\n"
+                "4. Use the sentence to check meaning.\n\n"
+                "> **Word of the Day: Synonym** — a word with a similar meaning."
+            ),
+        },
+        "Science": {
+            "early": (
+                "A towel touches the water.\n"
+                "Watch what happens right after.\n\n"
+                "1. Ask an adult to help.\n"
+                "2. Put one towel corner in water.\n"
+                "3. Watch the water move upward.\n"
+                "4. What changed on the towel?\n"
+                "5. Tell what happened first here.\n\n"
+                "Use only a little water."
+            ),
+            "middle": (
+                "A paper towel can pull water upward.\n\n"
+                "1. With an adult, place its corner in shallow water.\n"
+                "2. Watch what happens to the wet spot.\n"
+                "3. The touch is the cause; the change is the effect.\n\n"
+                "What do you notice?"
+            ),
+            "upper": (
+                "A paper towel can pull water upward through tiny spaces.\n\n"
+                "1. With an adult, place one corner in shallow water.\n"
+                "2. Observe how far the wet area travels.\n"
+                "3. The contact is the cause; the movement is an effect.\n\n"
+                "> **Word of the Day: Observe** — to look closely and notice."
+            ),
+        },
+        "Social Studies": {
+            "early": (
+                "Neighbors plan a bridge first.\n"
+                "Workers build the bridge next.\n"
+                "Then, neighbors cross the river.\n\n"
+                "1. Find what happened first here.\n"
+                "2. See what happened next here.\n"
+                "3. Put these events in order.\n"
+                "4. Tell why the bridge helps.\n\n"
+                "What would you like to know?"
+            ),
+            "middle": (
+                "Neighbors planned a bridge. Workers built it. Then people crossed the river.\n\n"
+                "1. Put the events in time order.\n"
+                "2. Notice how one event led to another.\n"
+                "3. Why might the bridge help the town?\n\n"
+                "What clue helped you?"
+            ),
+            "upper": (
+                "Neighbors planned a bridge. Workers built it. Then people crossed the river.\n\n"
+                "1. Use the timeline words to order events.\n"
+                "2. Think about why the bridge mattered to the town.\n"
+                "3. What changed after it was built?\n\n"
+                "> **Word of the Day: Timeline** — events shown in time order."
+            ),
+        },
+    }
+    return explanations[subject][reading_level]
+
+
+def demo_spelling_data_for_grade(grade):
+    if grade in ("Kindergarten", "1st Grade"):
+        return {
+            "visual_diagram": {
+                "kind": "word_helper",
+                "title": "Tap the sounds in cat",
+                "items": [
+                    {"label": "/k/ sound", "text": "c", "category": "consonant"},
+                    {"label": "/ă/ sound", "text": "a", "category": "vowel"},
+                    {"label": "/t/ sound", "text": "t", "category": "consonant"},
+                ],
+            },
+            "questions": [
+                {"format": "concept", "question": "Which letter fills c_t to make a pet?", "options": ["a", "e", "i", "o"], "correct_index": 0, "hint": "Say the short word slowly."},
+                {"format": "concept", "question": "Which sound starts the word cat?", "options": ["/k/", "/ă/", "/t/", "/m/"], "correct_index": 0, "hint": "Listen to the very first sound."},
+                {"format": "concept", "question": "Which one is a sight word?", "options": ["said", "sand", "sad", "sat"], "correct_index": 0, "hint": "Look for a word you may know by sight."},
+            ],
+            "worksheet_problems": [
+                {"format": "concept", "question": "Fill the missing letter: c_t", "answer": "a"},
+                {"format": "concept", "question": "Fill the missing letter: d_g", "answer": "o"},
+                {"format": "concept", "question": "Unscramble these letters to name a pet: tac", "answer": "cat"},
+                {"format": "concept", "question": "Put these words in ABC order: dog, cat, bat", "answer": "bat, cat, dog"},
+                {"format": "concept", "question": "Circle the sight word: sand, said, sad", "answer": "said"},
+            ],
+            "home_activity": "",
+        }
+    if grade in ("2nd Grade", "3rd Grade"):
+        return {
+            "visual_diagram": {
+                "kind": "word_helper",
+                "title": "Build the word ship",
+                "items": [
+                    {"label": "Blend", "text": "sh", "category": "blend"},
+                    {"label": "Vowel", "text": "i", "category": "vowel"},
+                    {"label": "Consonant", "text": "p", "category": "consonant"},
+                ],
+            },
+            "questions": [
+                {"format": "concept", "question": "Which letter pair starts ship?", "options": ["sh", "ch", "th", "wh"], "correct_index": 0, "hint": "Say the first sound part aloud."},
+                {"format": "concept", "question": "Which vowel completes sh_p?", "options": ["a", "e", "i", "o"], "correct_index": 2, "hint": "Listen for the short vowel sound."},
+                {"format": "concept", "question": "Unscramble pshi to make a word.", "options": ["ship", "shop", "fish", "push"], "correct_index": 0, "hint": "Try the sh blend at the start."},
+            ],
+            "worksheet_problems": [
+                {"format": "concept", "question": "Add the missing blend: __ip", "answer": "sh"},
+                {"format": "concept", "question": "Add the missing vowel: sh_p", "answer": "i"},
+                {"format": "concept", "question": "Unscramble: hsif", "answer": "fish"},
+                {"format": "concept", "question": "How many syllables are in ship?", "answer": "One"},
+                {"format": "concept", "question": "Put these words in ABC order: shop, ship, shut", "answer": "ship, shop, shut"},
+            ],
+            "home_activity": "",
+        }
+    return {
+        "visual_diagram": {
+            "kind": "word_helper",
+            "title": "Word to meaning to example",
+            "items": [
+                {"label": "Word", "text": "brave", "category": "word"},
+                {"label": "Meaning", "text": "Facing difficulty with courage", "category": "meaning"},
+                {"label": "Synonym", "text": "courageous", "category": "example"},
+                {"label": "Example", "text": "The brave explorer tried again.", "category": "example"},
+            ],
+        },
+        "questions": [
+            {"format": "concept", "question": "What does brave most nearly mean?", "options": ["Showing courage", "Feeling sleepy", "Moving quickly", "Speaking softly"], "correct_index": 0, "hint": "Look for the meaning about facing something hard."},
+            {"format": "concept", "question": "Which word is a synonym for brave?", "options": ["courageous", "careful", "quiet", "tired"], "correct_index": 0, "hint": "Choose a word with a similar meaning."},
+            {"format": "concept", "question": "Which sentence uses brave correctly?", "options": ["The brave hiker crossed the small stream.", "The brave pillow was soft.", "She brave the blue color.", "A brave means a kind of shoe."], "correct_index": 0, "hint": "Find the sentence about facing a challenge."},
+        ],
+        "worksheet_problems": [
+            {"format": "concept", "question": "Write a kid-friendly meaning for brave.", "answer": "Facing something difficult with courage."},
+            {"format": "concept", "question": "Write one synonym for brave.", "answer": "Courageous or bold."},
+            {"format": "concept", "question": "Choose the synonym: brave or sleepy.", "answer": "Brave."},
+            {"format": "concept", "question": "Complete the sentence: The ___ explorer kept going.", "answer": "brave"},
+            {"format": "concept", "question": "Write a sentence using brave.", "answer": "Answers will vary; it should use brave correctly."},
+        ],
+        "home_activity": "",
+    }
+
+
+def subject_guidance_for_selection(subject):
+    if subject == "Auto-Detect":
+        guidance = "\n".join(
+            f"- {name}: {instructions}"
+            for name, instructions in SUBJECT_GUIDANCE.items()
+        )
+        return (
+            "First identify the best matching subject from the homework. "
+            "Use the matching subject rules below, then return that subject "
+            "name in the JSON field `subject`.\n"
+            f"{guidance}"
+        )
+    return SUBJECT_GUIDANCE[subject]
+
+
+def build_lesson_prompt(
+    grade,
+    interest,
+    homework_details,
+    selected_subject,
+):
+    guidance = subject_guidance_for_selection(selected_subject)
+    if selected_subject == "Math":
+        math_rules = (
+            "For Math, the 3 question formats must be equation, number_words, "
+            "themed in that order. All five worksheet items must instead use "
+            "the exact format extracted into homework_analysis.format."
+        )
+    elif selected_subject == "Auto-Detect":
+        math_rules = (
+            "If the detected subject is Math, use the Math interactive-question "
+            "formats described above and match all worksheet items to "
+            "homework_analysis.format. For other subjects, use format concept "
+            "for all three interactive questions."
+        )
+    else:
+        math_rules = (
+            "Use format concept for all three interactive questions."
+        )
+
+    return f"""
+You are a warm, patient elementary-school tutor helping a parent explain homework to a child.
+The child's grade: {grade}
+The child's favorite interest: {interest or "not specified"}
+Requested subject: {selected_subject}
+Homework problem or passage: {homework_details}
+
+First inspect the supplied homework text and/or uploaded image. Extract the
+specific core skill, the observed difficulty level, and the original task
+format into `homework_analysis`. Describe the narrow skill rather than only
+the broad subject, describe difficulty using concrete grade-relative details,
+and describe the task format as it appears (for example: direct equation,
+number-word equation, short word problem, fill-in-the-blank, unscramble, or
+short response). Do not infer hidden or unreadable details.
+
+Treat the uploaded image and homework text as private student work. If an
+image contains a child's full name, a teacher's name, or a school name,
+strictly ignore it and never repeat or mention it. Never repeat email
+addresses, phone numbers, street addresses, or other identifying details.
+Refer to people and places generically when needed.
+
+Choose and teach the requested subject using these directions:
+{guidance}
+
+The explanation must strictly follow these grade-level reading rules:
+{reading_instructions_for_grade(grade)}
+Use a few small numbered steps. Keep sentences short, clear, encouraging,
+and appropriate for the child's grade. Do not use adult or AI jargon.
+Do not reveal the final answer at the beginning; guide the child to reason it out.
+
+Create exactly 3 interactive multiple-choice questions and exactly 5 fresh
+printable worksheet problems that practice the exact core skill, difficulty,
+and task format extracted from the source. Keep all five problems at the same
+challenge level. Do not copy the source problem verbatim or add unrelated
+generic filler. Tailor wording and suitable examples to the child's grade and
+interest without changing the assessed skill. Provide an accurate Parent
+Answer Key; independently check each answer against its problem. Also create
+a `parent_cheat_sheet` tailored to the extracted skill and grade, with a brief
+`how_schools_teach_this` explanation and 2–4 specific
+`common_mistakes_to_watch_for`. Keep parent guidance separate from the child's
+five worksheet problems.
+Set every `worksheet_problems[].format` to the exact same concise format
+description as `homework_analysis.format`; do not use a generic placeholder.
+Order the interactive questions from easiest to slightly more challenging.
+Give every interactive question exactly 4 distinct choices, one correct
+zero-based correct_index, and three progressive hints plus an
+`another_way` explanation. Every hint and `another_way` must follow the
+selected grade's reading rules and naturally connect to the child's favorite
+interest; if the interest is blank, use familiar everyday objects.
+Hint 1 must encourage the child and include an `eliminate_option_index` for
+one incorrect choice (never the correct choice). Hint 2 must explain the same
+concept in a completely different, simpler way using concrete objects or a
+visual letter/number breakdown. Hint 3 must walk through clear steps up to,
+but not state, the final answer so the child can choose confidently.
+`another_way` must be a distinct alternate explanation, not a copy of Hint 2,
+and must not reveal the correct choice.
+Connect to the child's interest only when it fits the lesson.
+{math_rules}
+For Math worksheet problems, use the same task format identified in
+homework_analysis.format for all five problems; do not force the mixed-format
+practice-question pattern onto the printable worksheet.
+For a non-math subject, every practice question and worksheet problem must
+belong to that subject, not arithmetic.
+
+Return a visual_diagram object with a short title, 2–8 items, and exactly
+these fields on each item: label, text, category. Also include a custom,
+colorful `illustration_svg` in the visual_diagram, one `illustration_svg` for
+each interactive question, and one for each printable problem. Each drawing
+must clearly teach that specific problem skill, subject, and the child's
+interest; vary the visuals rather than repeating generic decoration. Use
+bright, friendly colors and compact, clean workbook art made from a few simple
+shapes and short labels. Keep every SVG under 1,200 characters and never over
+8,000 characters; keep the full JSON response concise. Use
+recognizable art (such as grouped counters, a number line, fraction shapes,
+story clues, color-coded word tiles, science cause-and-effect, or a timeline).
+Use dark `#0F172A` text and outlines with pastel, high-contrast fills. Do not
+put the correct answer or option into an illustration; help the child reason
+without solving the problem for them.
+
+Every `illustration_svg` must be a complete inline SVG string with
+`viewBox="0 0 320 180"` and a visible background or colorful shapes. Keep each
+SVG compact and under 1,200 characters (never over 8,000). Use
+only these SVG elements: svg, title, desc,
+defs, linearGradient, radialGradient, stop, g, rect, circle, ellipse, line,
+polyline, polygon, path, text, and tspan. Allowed attributes are id, width,
+height, viewBox, preserveAspectRatio, x, y, x1, x2, y1, y2, cx, cy, r, rx, ry,
+d, points, transform, gradientTransform, gradientUnits, offset, stop-color,
+stop-opacity, fill, fill-opacity, fill-rule, stroke, stroke-width, stroke-opacity,
+stroke-dasharray, stroke-linecap, stroke-linejoin, opacity, font-size,
+font-weight, font-family, text-anchor, and dominant-baseline. Use explicit
+SVG attributes and hex colors; do not use style attributes, scripts, animation,
+foreignObject, embedded images, event handlers, or external URLs. SVG text must be short,
+grade-appropriate, and contain no child's name, teacher, school, or other
+private details. Return SVG as a JSON string with quotes escaped correctly.
+Use the required diagram kind and category names:
+- Math equation: categories number, operator, or unknown. Math number_line: categories number, jump, or unknown.
+- Reading & Comprehension: kind clue_words; categories clue or detail.
+- Grammar & Writing: kind sentence_parts; categories noun, verb, adjective, or other.
+- Spelling, Phonics & Vocabulary: kind word_helper; categories letter, vowel, consonant, blend, syllable, word, meaning, or example. Use letter tiles/sound boxes for spelling and phonics, or a Word → Meaning → Example sequence for vocabulary.
+- Science: kind cause_effect; categories cause, effect, or test.
+- Social Studies: kind timeline; category event.
+Each item must contain short plain text, never HTML.
+Set home_activity to a short, safe adult-supervised household observation for
+Science; for other subjects use an empty string. Science activities must not
+use heat, chemicals, sharp tools, electricity, tasting, or unsafe materials.
+
+The JSON template below shows the exact array lengths. Replace every
+angle-bracket placeholder with real content and required format names.
+Return exactly 3 question objects and 5 worksheet objects.
+{{
+  "subject": "Choose exactly one: Math; Reading & Comprehension; Grammar & Writing; Spelling, Phonics & Vocabulary; Science; Social Studies",
+  "explanation": "A Markdown step-by-step explanation",
+  "homework_analysis": {{
+    "core_skill": "The specific skill shown in the source homework",
+    "difficulty_level": "The observed, grade-relative challenge level",
+    "format": "A concise description of the source task format"
+  }},
+  "parent_cheat_sheet": {{
+    "how_schools_teach_this": "A brief, accurate teaching approach for this skill",
+    "common_mistakes_to_watch_for": [
+      "A specific likely mistake",
+      "Another specific likely mistake"
+    ]
+  }},
+  "visual_diagram": {{
+    "kind": "subject-appropriate kind",
+    "title": "Short visual title",
+    "illustration_svg": "A complete, colorful inline SVG string for this exact lesson",
+    "items": [
+      {{"label": "Short label", "text": "Short safe text", "category": "allowed category"}},
+      {{"label": "Short label", "text": "Short safe text", "category": "allowed category"}}
+    ]
+  }},
+  "home_activity": "",
+  "celebration_emojis": ["🚀", "🪐", "🌙", "⭐"],
+  "questions": [
+    {{
+      "format": "<required format for Question 1>",
+      "question": "A short subject-specific question",
+      "options": ["Choice A", "Choice B", "Choice C", "Choice D"],
+      "correct_index": 0,
+      "illustration_svg": "A small colorful inline SVG that teaches this question",
+      "hints": [
+        {{"text": "Warm Hint 1 that rules out one wrong choice", "eliminate_option_index": 1}},
+        {{"text": "A simpler, different Hint 2"}},
+        {{"text": "A step-by-step Hint 3 that stops before the answer"}}
+      ],
+      "another_way": "A distinct, grade-level alternate explanation"
+    }},
+    {{
+      "format": "<required format for Question 2>",
+      "question": "A short subject-specific question",
+      "options": ["Choice A", "Choice B", "Choice C", "Choice D"],
+      "correct_index": 0,
+      "illustration_svg": "A small colorful inline SVG that teaches this question",
+      "hints": [
+        {{"text": "Warm Hint 1 that rules out one wrong choice", "eliminate_option_index": 1}},
+        {{"text": "A simpler, different Hint 2"}},
+        {{"text": "A step-by-step Hint 3 that stops before the answer"}}
+      ],
+      "another_way": "A distinct, grade-level alternate explanation"
+    }},
+    {{
+      "format": "<required format for Question 3>",
+      "question": "A short subject-specific question",
+      "options": ["Choice A", "Choice B", "Choice C", "Choice D"],
+      "correct_index": 0,
+      "illustration_svg": "A small colorful inline SVG that teaches this question",
+      "hints": [
+        {{"text": "Warm Hint 1 that rules out one wrong choice", "eliminate_option_index": 1}},
+        {{"text": "A simpler, different Hint 2"}},
+        {{"text": "A step-by-step Hint 3 that stops before the answer"}}
+      ],
+      "another_way": "A distinct, grade-level alternate explanation"
+    }}
+  ],
+  "worksheet_problems": [
+    {{"format": "Exactly the same source format as homework_analysis.format", "question": "A fresh problem at the same skill and difficulty", "answer": "Verified parent answer", "illustration_svg": "A small colorful inline SVG for this problem"}},
+    {{"format": "Exactly the same source format as homework_analysis.format", "question": "A fresh problem at the same skill and difficulty", "answer": "Verified parent answer", "illustration_svg": "A small colorful inline SVG for this problem"}},
+    {{"format": "Exactly the same source format as homework_analysis.format", "question": "A fresh problem at the same skill and difficulty", "answer": "Verified parent answer", "illustration_svg": "A small colorful inline SVG for this problem"}},
+    {{"format": "Exactly the same source format as homework_analysis.format", "question": "A fresh problem at the same skill and difficulty", "answer": "Verified parent answer", "illustration_svg": "A small colorful inline SVG for this problem"}},
+    {{"format": "Exactly the same source format as homework_analysis.format", "question": "A fresh problem at the same skill and difficulty", "answer": "Verified parent answer", "illustration_svg": "A small colorful inline SVG for this problem"}}
+  ]
+}}
+"""
+
+
+def plain_text_for_speech(markdown_text):
+    speech_text = re.sub(r"(?m)^\s*(?:\d+[.)]\s*|>\s*|#{1,6}\s*)", "", markdown_text)
+    speech_text = re.sub(r"[*_`]", "", speech_text)
+    return re.sub(r"\s+", " ", speech_text).strip()
+
+
+def speech_voice_profile(interest):
+    normalized_interest = interest.casefold()
+    if any(
+        keyword in normalized_interest
+        for keyword in ("princess", "unicorn", "fairy", "fairytale", "magic")
+    ):
+        return {
+            "voice_names": ["samantha", "victoria", "karen", "tessa", "zira", "female"],
+            "pitch": 1.35,
+            "rate": 0.94,
+        }
+    if any(
+        keyword in normalized_interest
+        for keyword in (
+            "dinosaur", "dino", "monster", "space", "astronaut", "galaxy",
+            "planet", "alien", "rocket",
+        )
+    ):
+        return {
+            "voice_names": ["daniel", "alex", "david", "mark", "male"],
+            "pitch": 0.82,
+            "rate": 0.98,
+        }
+    if any(
+        keyword in normalized_interest
+        for keyword in (
+            "game", "gaming", "sport", "soccer", "football", "basketball",
+            "baseball", "hockey", "tennis", "racing",
+        )
+    ):
+        return {
+            "voice_names": ["google us english", "zira", "samantha", "daniel", "alex"],
+            "pitch": 1.18,
+            "rate": 1.08,
+        }
+    return {
+        "voice_names": ["karen", "samantha", "alex", "english"],
+        "pitch": 1.0,
+        "rate": 0.92,
+    }
+
+
+def read_aloud_component(markdown_text, interest, button_label="Read to Me"):
+    speech_text = json.dumps(plain_text_for_speech(markdown_text))
+    speech_text = (
+        speech_text.replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+    voice_profile = json.dumps(speech_voice_profile(interest))
+    safe_button_label = html.escape(button_label, quote=True)
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body {{ margin: 0; font-family: Arial, sans-serif; }}
+    .speech-controls {{ display: flex; flex-wrap: wrap; gap: 0.6rem; }}
+    button {{
+      align-items: center;
+      border: 0;
+      border-radius: 999px;
+      color: #ffffff;
+      cursor: pointer;
+      display: inline-flex;
+      font-size: 1rem;
+      font-weight: 800;
+      gap: 0.55rem;
+      padding: 0.6rem 1rem;
+    }}
+    #read-button {{ background: linear-gradient(100deg, #4f46e5, #9333ea); }}
+    #stop-button {{ background: linear-gradient(100deg, #e11d48, #f97316); }}
+    button:focus-visible {{ outline: 3px solid #0f172a; outline-offset: 3px; }}
+    img {{ height: 24px; width: 24px; }}
+  </style>
+</head>
+<body>
+  <div class="speech-controls">
+    <button id="read-button" type="button" aria-label="{safe_button_label}">
+      <img src="https://fonts.gstatic.com/s/e/notoemoji/17.0/1f50a/32.png" alt="">
+      {safe_button_label}
+    </button>
+    <button id="stop-button" type="button" aria-label="Stop reading">
+      <img src="https://fonts.gstatic.com/s/e/notoemoji/17.0/23f9/32.png" alt="">
+      Stop
+    </button>
+  </div>
+  <script>
+    const readButton = document.getElementById("read-button");
+    const stopButton = document.getElementById("stop-button");
+    const speechText = {speech_text};
+    const voiceProfile = {voice_profile};
+
+    function selectVoice(voices) {{
+      const englishVoices = voices.filter(voice =>
+        voice.lang && voice.lang.toLowerCase().startsWith("en")
+      );
+      for (const preferredName of voiceProfile.voice_names) {{
+        const match = englishVoices.find(voice =>
+          voice.name.toLowerCase().includes(preferredName)
+        );
+        if (match) return match;
+      }}
+      return englishVoices.find(voice => voice.default) || englishVoices[0] || voices[0];
+    }}
+
+    readButton.addEventListener("click", () => {{
+      if (!("speechSynthesis" in window) || !("SpeechSynthesisUtterance" in window)) {{
+        readButton.textContent = "Speech is not available in this browser.";
+        return;
+      }}
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(speechText);
+      const voice = selectVoice(window.speechSynthesis.getVoices());
+      if (voice) utterance.voice = voice;
+      utterance.pitch = voiceProfile.pitch;
+      utterance.rate = voiceProfile.rate;
+      window.speechSynthesis.speak(utterance);
+    }});
+    stopButton.addEventListener("click", () => {{
+      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    }});
+  </script>
+</body>
+</html>"""
+
+
+def generate_with_retries(client, model, contents):
+    retries = 0
+    while True:
+        try:
+            return client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    max_output_tokens=8192,
+                    system_instruction=GEMINI_SYSTEM_INSTRUCTION,
+                ),
+            )
+        except errors.APIError as exc:
+            if exc.code != 503 or retries >= MAX_API_RETRIES:
+                raise
+            retries += 1
+            time.sleep(RETRY_PAUSE_SECONDS)
+
+
+def generate_lesson(client, contents):
+    try:
+        return generate_with_retries(client, MODEL_NAME, contents), MODEL_NAME
+    except errors.APIError as exc:
+        if exc.code != 503:
+            raise
+
+    fallback_errors = []
+    for fallback_model in FALLBACK_MODEL_NAMES:
+        try:
+            return (
+                generate_with_retries(client, fallback_model, contents),
+                fallback_model,
+            )
+        except errors.APIError as exc:
+            if exc.code not in (404, 503):
+                raise
+            fallback_errors.append(exc)
+
+    if not fallback_errors:
+        raise RuntimeError("No Gemini fallback models are configured.")
+    raise fallback_errors[-1]
+
+
+def generate_parsed_lesson(client, contents, grade, requested_subject, interest):
+    last_error = None
+    for attempt in range(2):
+        request_contents = contents
+        if attempt:
+            request_contents = list(contents)
+            request_contents[0] = (
+                f"{contents[0]}\n\n"
+                "Retry: return one complete, valid JSON lesson. Include all required "
+                "fields, exactly four distinct choices per practice question, three "
+                "progressive hints, and a compact, safe inline SVG for every question."
+            )
+        response, model_used = generate_lesson(client, request_contents)
+        if not isinstance(response.text, str) or not response.text.strip():
+            last_error = ValueError("Gemini returned an empty lesson.")
+            continue
+        try:
+            lesson = parse_lesson_response(
+                response.text,
+                grade,
+                requested_subject,
+                interest,
+            )
+        except ValueError as exc:
+            last_error = exc
+            continue
+        return lesson, model_used
+
+    raise ValueError(
+        f"Gemini could not provide a usable lesson after one retry: {last_error}"
+    ) from last_error
+
+
+def compact_practice_badge(subject, question_number):
+    subject_label = {
+        "Reading & Comprehension": "Reading",
+        "Grammar & Writing": "Writing",
+        "Spelling, Phonics & Vocabulary": "Phonics",
+        "Social Studies": "History",
+    }.get(subject, subject)
+    root = ET.Element(
+        "svg",
+        {
+            "viewBox": "0 0 320 180",
+            "width": "320",
+            "height": "180",
+        },
+    )
+    ET.SubElement(root, "title").text = f"{subject_label} practice badge"
+    ET.SubElement(
+        root,
+        "rect",
+        {
+            "x": "3",
+            "y": "3",
+            "width": "314",
+            "height": "174",
+            "rx": "24",
+            "fill": "#E0F2FE",
+            "stroke": "#0284C7",
+            "stroke-width": "4",
+        },
+    )
+    ET.SubElement(
+        root,
+        "circle",
+        {"cx": "58", "cy": "90", "r": "30", "fill": "#FDE68A"},
+    )
+    ET.SubElement(
+        root,
+        "path",
+        {
+            "d": "M58 67 L65 82 L82 84 L70 96 L73 113 L58 105 L43 113 L46 96 L34 84 L51 82 Z",
+            "fill": "#F97316",
+            "stroke": "#0F172A",
+            "stroke-width": "2",
+        },
+    )
+    ET.SubElement(
+        root,
+        "text",
+        {
+            "x": "102",
+            "y": "84",
+            "fill": "#0F172A",
+            "font-size": "24",
+            "font-weight": "bold",
+        },
+    ).text = subject_label
+    ET.SubElement(
+        root,
+        "text",
+        {
+            "x": "103",
+            "y": "117",
+            "fill": "#0F172A",
+            "font-size": "18",
+            "font-weight": "bold",
+        },
+    ).text = f"Practice {question_number}"
+    return sanitize_svg(ET.tostring(root, encoding="unicode"))
+
+
+def normalize_practice_question(question, question_number, subject):
+    options = question.get("options")
+    correct_index = question.get("correct_index")
+    if (
+        not isinstance(options, list)
+        or type(correct_index) is not int
+        or not 0 <= correct_index < len(options)
+        or not isinstance(options[correct_index], str)
+        or not options[correct_index].strip()
+    ):
+        raise ValueError("A practice question must include its correct answer choice.")
+
+    correct_answer = options[correct_index].strip()
+    unique_options = []
+    for option in options:
+        if isinstance(option, str) and option.strip():
+            cleaned_option = option.strip()
+            if cleaned_option not in unique_options:
+                unique_options.append(cleaned_option)
+
+    if correct_answer not in unique_options:
+        raise ValueError("A practice question's correct choice is invalid.")
+    if len(unique_options) > 4:
+        if correct_answer in unique_options[:4]:
+            unique_options = unique_options[:4]
+        else:
+            unique_options = unique_options[:3] + [correct_answer]
+
+    fallback_choices = (
+        "Not sure yet",
+        "Let's look again",
+        "Try another clue",
+        "Think it through",
+    )
+    for fallback_choice in fallback_choices:
+        if len(unique_options) == 4:
+            break
+        if fallback_choice not in unique_options:
+            unique_options.append(fallback_choice)
+    while len(unique_options) < 4:
+        unique_options.append(f"Try another idea ({len(unique_options) + 1})")
+
+    question["options"] = unique_options
+    question["correct_index"] = unique_options.index(correct_answer)
+
+    fallback_guidance = {
+        "Math": (
+            "Picture the numbers as small groups. Count or change one group at a time.",
+            "First read the numbers. Next use the operation or pattern. Compare the choices, then pick the one that fits.",
+            "Imagine the numbers as blocks you can move. What would you move first?",
+        ),
+        "Reading & Comprehension": (
+            "Look back at one short part of the text. Which choice matches its clue?",
+            "First find a clue in the text. Next check what it says. Compare the choices, then pick the one the text supports.",
+            "Retell the important part in your own words, then find the choice that matches.",
+        ),
+        "Grammar & Writing": (
+            "Say the sentence aloud. Listen for the word doing the job the question asks about.",
+            "First read the sentence. Next find the word part named in the question. Check each choice's job, then pick the match.",
+            "Imagine the sentence as a team. Each word has a job; look for the word with the right job.",
+        ),
+        "Spelling, Phonics & Vocabulary": (
+            "Say the word slowly. Listen for each sound and tap one box for each sound.",
+            "First say the word slowly. Next listen to each sound. Match the sounds to the letters, then pick the best choice.",
+            "Picture the word as letter tiles. Say each part, then find the choice that matches.",
+        ),
+        "Science": (
+            "Picture the test. Notice what you do first and what changes next.",
+            "First identify what changed. Next compare it with what you did. Check which choice matches what you observed.",
+            "Tell what happened before and after the test. Then look for the choice that fits.",
+        ),
+        "Social Studies": (
+            "Picture the events on a path. Find what happened first, then what came next.",
+            "First find the event or clue. Next think about its place in the story. Compare the choices, then pick the one that fits.",
+            "Retell the events in order. Which choice matches the part the question asks about?",
+        ),
+    }
+    hint_two, hint_three, another_way = fallback_guidance[subject]
+    fallback_hints = (
+        "Nice try! Let's look for one clue together.",
+        hint_two,
+        hint_three,
+    )
+    source_hints = question.get("hints")
+    source_hints = source_hints if isinstance(source_hints, list) else []
+    normalized_hints = []
+    for hint_number, fallback_text in enumerate(fallback_hints):
+        source_hint = (
+            source_hints[hint_number]
+            if hint_number < len(source_hints)
+            and isinstance(source_hints[hint_number], dict)
+            else {}
+        )
+        hint_text = source_hint.get("text")
+        if not isinstance(hint_text, str) or not hint_text.strip() or len(hint_text) > 400:
+            hint_text = fallback_text
+        normalized_hint = {"text": hint_text}
+        if hint_number == 0:
+            eliminated_index = source_hint.get("eliminate_option_index")
+            if (
+                type(eliminated_index) is not int
+                or not 0 <= eliminated_index < len(unique_options)
+                or eliminated_index == question["correct_index"]
+            ):
+                eliminated_index = next(
+                    index
+                    for index in range(len(unique_options))
+                    if index != question["correct_index"]
+                )
+            normalized_hint["eliminate_option_index"] = eliminated_index
+        normalized_hints.append(normalized_hint)
+    question["hints"] = normalized_hints
+
+    alternate_explanation = question.get("another_way")
+    if (
+        not isinstance(alternate_explanation, str)
+        or not alternate_explanation.strip()
+        or len(alternate_explanation) > 600
+    ):
+        question["another_way"] = another_way
+
+    illustration = question.get("illustration_svg")
+    try:
+        question["illustration_svg"] = sanitize_svg(illustration)
+    except ValueError:
+        question["illustration_svg"] = compact_practice_badge(
+            subject,
+            question_number,
+        )
+
+
+def normalize_practice_questions(questions, subject, grade, interest):
+    source_questions = questions if isinstance(questions, list) else []
+    fallback_questions = demo_lesson_for_subject(
+        subject,
+        grade,
+        interest,
+    )["questions"]
+    allowed_formats = (
+        ("equation", "number_words", "themed")
+        if subject == "Math"
+        else ("concept",)
+    )
+    normalized_questions = []
+    used_formats = set()
+
+    for question in source_questions:
+        if (
+            not isinstance(question, dict)
+            or not isinstance(question.get("question"), str)
+            or not question["question"].strip()
+            or question.get("format") not in allowed_formats
+            or (
+                subject == "Math"
+                and question["format"] in used_formats
+            )
+        ):
+            continue
+        try:
+            normalize_practice_question(
+                question,
+                len(normalized_questions) + 1,
+                subject,
+            )
+        except ValueError:
+            continue
+        normalized_questions.append(question)
+        used_formats.add(question["format"])
+        if len(normalized_questions) == 3:
+            break
+
+    if subject == "Math":
+        fallbacks_by_format = {
+            question["format"]: question for question in fallback_questions
+        }
+        for required_format in allowed_formats:
+            if required_format in used_formats:
+                continue
+            fallback_question = dict(fallbacks_by_format[required_format])
+            normalize_practice_question(
+                fallback_question,
+                len(normalized_questions) + 1,
+                subject,
+            )
+            normalized_questions.append(fallback_question)
+            used_formats.add(required_format)
+        return normalized_questions[:3]
+
+    for fallback_question in fallback_questions:
+        if len(normalized_questions) == 3:
+            break
+        fallback_question = dict(fallback_question)
+        normalize_practice_question(
+            fallback_question,
+            len(normalized_questions) + 1,
+            subject,
+        )
+        normalized_questions.append(fallback_question)
+    return normalized_questions[:3]
+
+
+def parse_lesson_response(response_text, grade, requested_subject, interest=""):
+    lesson = json.loads(response_text)
+    if not isinstance(lesson, dict):
+        raise ValueError("The response must be a JSON object.")
+
+    subject = lesson.get("subject")
+    explanation = lesson.get("explanation")
+    homework_analysis = lesson.get("homework_analysis")
+    parent_cheat_sheet = lesson.get("parent_cheat_sheet")
+    visual_diagram = lesson.get("visual_diagram")
+    home_activity = lesson.get("home_activity")
+    questions = lesson.get("questions")
+    worksheet_problems = lesson.get("worksheet_problems")
+    celebration_emojis = lesson.get("celebration_emojis")
+    if subject not in LESSON_SUBJECTS:
+        raise ValueError("The response is missing a supported subject.")
+    if requested_subject != "Auto-Detect" and subject != requested_subject:
+        raise ValueError("The response subject does not match the selected subject.")
+    if not isinstance(explanation, str) or not explanation.strip():
+        raise ValueError("The response is missing its explanation.")
+    if (
+        not isinstance(homework_analysis, dict)
+        or any(
+            not isinstance(homework_analysis.get(field), str)
+            or not homework_analysis[field].strip()
+            or len(homework_analysis[field]) > 200
+            for field in ("core_skill", "difficulty_level", "format")
+        )
+    ):
+        raise ValueError("The response is missing a valid homework skill analysis.")
+    if (
+        not isinstance(parent_cheat_sheet, dict)
+        or not isinstance(parent_cheat_sheet.get("how_schools_teach_this"), str)
+        or not parent_cheat_sheet["how_schools_teach_this"].strip()
+        or len(parent_cheat_sheet["how_schools_teach_this"]) > 600
+        or not isinstance(
+            parent_cheat_sheet.get("common_mistakes_to_watch_for"), list
+        )
+        or not 2 <= len(parent_cheat_sheet["common_mistakes_to_watch_for"]) <= 4
+        or any(
+            not isinstance(mistake, str)
+            or not mistake.strip()
+            or len(mistake) > 200
+            for mistake in parent_cheat_sheet["common_mistakes_to_watch_for"]
+        )
+    ):
+        raise ValueError("The response is missing a valid parent cheat sheet.")
+    if grade in ("4th Grade", "5th Grade") and not re.search(
+        r"(?m)^>\s*\*\*Word of the Day:",
+        explanation,
+        re.IGNORECASE,
+    ):
+        raise ValueError("The response is missing its highlighted Word of the Day.")
+    if (
+        not isinstance(celebration_emojis, list)
+        or len(celebration_emojis) != 4
+        or any(
+            not isinstance(emoji, str)
+            or not emoji.strip()
+            or len(emoji) > 8
+            or any(character.isspace() for character in emoji)
+            for emoji in celebration_emojis
+        )
+    ):
+        raise ValueError("The response must include exactly 4 celebration emojis.")
+    if len(set(celebration_emojis)) != 4:
+        raise ValueError("The response must include 4 different celebration emojis.")
+    if not isinstance(worksheet_problems, list) or len(worksheet_problems) != 5:
+        raise ValueError("The response must include exactly 5 worksheet problems.")
+
+    if (
+        not isinstance(visual_diagram, dict)
+        or not isinstance(visual_diagram.get("kind"), str)
+        or visual_diagram["kind"] not in SUBJECT_DIAGRAM_KINDS[subject]
+        or not isinstance(visual_diagram.get("title"), str)
+        or not visual_diagram["title"].strip()
+        or not isinstance(visual_diagram.get("illustration_svg"), str)
+        or not isinstance(visual_diagram.get("items"), list)
+        or not 2 <= len(visual_diagram["items"]) <= 8
+    ):
+        raise ValueError("The response is missing a valid subject visual diagram.")
+    diagram_kind = visual_diagram["kind"]
+    for item in visual_diagram["items"]:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("label"), str)
+            or not item["label"].strip()
+            or not isinstance(item.get("text"), str)
+            or not item["text"].strip()
+            or not isinstance(item.get("category"), str)
+            or item.get("category") not in DIAGRAM_CATEGORIES[diagram_kind]
+        ):
+            raise ValueError("A visual diagram item is not in the expected format.")
+    visual_diagram["illustration_svg"] = sanitize_svg(
+        visual_diagram["illustration_svg"]
+    )
+    if not isinstance(home_activity, str):
+        raise ValueError("The response is missing its optional home activity field.")
+    if subject == "Science" and not home_activity.strip():
+        raise ValueError("A science lesson must include a safe home activity.")
+
+    questions = normalize_practice_questions(
+        questions,
+        subject,
+        grade,
+        interest if isinstance(interest, str) else "",
+    )
+
+    for problem in worksheet_problems:
+        if (
+            not isinstance(problem, dict)
+            or not isinstance(problem.get("question"), str)
+            or not problem["question"].strip()
+            or not isinstance(problem.get("format"), str)
+            or problem["format"].strip().casefold()
+            != homework_analysis["format"].strip().casefold()
+            or not isinstance(problem.get("answer"), str)
+            or not problem["answer"].strip()
+            or not isinstance(problem.get("illustration_svg"), str)
+        ):
+            raise ValueError(
+                "Each worksheet problem must match the analyzed source format and include an answer and illustration."
+            )
+        problem["illustration_svg"] = sanitize_svg(problem["illustration_svg"])
+
+    return {
+        "subject": subject,
+        "explanation": explanation,
+        "homework_analysis": homework_analysis,
+        "parent_cheat_sheet": parent_cheat_sheet,
+        "visual_diagram": visual_diagram,
+        "home_activity": home_activity,
+        "questions": questions,
+        "worksheet_problems": worksheet_problems,
+        "celebration_emojis": celebration_emojis,
+    }
+
+
+def make_visual_diagram(diagram):
+    kind = diagram["kind"]
+    illustration_svg = sanitize_svg(diagram["illustration_svg"])
+    items = []
+    for item in diagram["items"]:
+        category = item["category"]
+        items.append(
+            f'<div class="visual-item {html.escape(category)}">'
+            f'<span class="visual-label">{html.escape(item["label"])}</span>'
+            f'<strong>{html.escape(item["text"])}</strong></div>'
+        )
+
+    categories = {item["category"] for item in diagram["items"]}
+    word_chain = kind == "word_helper" and bool(
+        categories.intersection({"word", "meaning", "example"})
+    )
+    separator = (
+        '<span class="visual-arrow" aria-hidden="true">→</span>'
+        if kind in ("number_line", "timeline", "cause_effect") or word_chain
+        else ""
+    )
+    content = separator.join(items)
+    if kind == "sentence_parts" or (kind == "word_helper" and not word_chain):
+        content = "".join(items)
+    visual_items_class = f"visual-items {html.escape(kind)}"
+    if kind == "word_helper":
+        visual_items_class += " word-chain" if word_chain else " word-tiles"
+    return (
+        '<div class="visual-diagram">'
+        f'<strong class="visual-title">{html.escape(diagram["title"])}</strong>'
+        f'<div class="illustration-frame">{illustration_svg}</div>'
+        f'<div class="{visual_items_class}">{content}</div>'
+        "</div>"
+    )
+
+
+SUBJECT_BADGE_ICONS = {
+    "Math": "🧮",
+    "Reading & Comprehension": "📚",
+    "Grammar & Writing": "✍️",
+    "Spelling, Phonics & Vocabulary": "🔤",
+    "Science": "🔬",
+    "Social Studies": "🗺️",
+}
+
+
+def make_workbook_section_banner(title, subtitle, icon, style_variant):
+    if style_variant not in {"lesson", "practice", "worksheet"}:
+        raise ValueError("Choose a supported workbook section style.")
+    return (
+        f'<div class="workbook-section-banner {style_variant}-section-banner">'
+        f'<span class="section-banner-icon" aria-hidden="true">{html.escape(icon)}</span>'
+        '<div class="section-banner-copy">'
+        f'<span class="section-banner-kicker">{html.escape(subtitle)}</span>'
+        f'<strong>{html.escape(title)}</strong>'
+        "</div></div>"
+    )
+
+
+def make_subject_grade_badges(subject, grade):
+    subject_icon = SUBJECT_BADGE_ICONS.get(subject, "🌟")
+    return (
+        '<div class="lesson-badges">'
+        f'<span class="lesson-badge subject-badge">{subject_icon} {html.escape(subject)}</span>'
+        f'<span class="lesson-badge grade-badge">🎒 {html.escape(grade)}</span>'
+        "</div>"
+    )
+
+
+def make_svg_illustration(svg_markup, alt_text, class_name="practice-art"):
+    safe_svg = sanitize_svg(svg_markup)
+    safe_alt_text = html.escape(alt_text, quote=True)
+    safe_class_name = html.escape(class_name, quote=True)
+    return (
+        f'<figure class="illustration-card {safe_class_name}" role="img" '
+        f'aria-label="{safe_alt_text}">{safe_svg}</figure>'
+    )
+
+
+def demo_celebration_emojis(interest):
+    normalized_interest = interest.casefold()
+    if not normalized_interest:
+        return ["⭐", "✨", "🎉", "🎊"]
+
+    theme_keywords = {
+        "princess": ("princess", "fairy tale", "castle"),
+        "dinosaur": ("dinosaur", "dino"),
+        "space": ("space", "astronaut", "planet", "galaxy"),
+        "gaming": ("gaming", "video game", "game", "minecraft"),
+        "animals": (
+            "animal", "pet", "cat", "dog", "puppy", "kitten",
+            "horse", "panda", "tiger", "lion", "shark", "bird",
+        ),
+    }
+    for theme, keywords in theme_keywords.items():
+        if any(keyword in normalized_interest for keyword in keywords):
+            return DEMO_CELEBRATION_THEMES[theme]
+    return ["⭐", "✨", "🎉", "🎊"]
+
+
+def demo_interest_word(interest):
+    normalized_interest = interest.casefold()
+    theme_words = {
+        "dinosaur": ("dinosaur", "dino"),
+        "game": ("video game", "gaming", "game", "minecraft"),
+        "space": ("space", "astronaut", "planet", "galaxy"),
+        "magic": ("princess", "unicorn", "fairy", "magic"),
+        "animal": ("animal", "pet", "cat", "dog", "horse", "panda"),
+    }
+    for theme_word, keywords in theme_words.items():
+        if any(keyword in normalized_interest for keyword in keywords):
+            return theme_word
+    words = re.findall(r"[A-Za-z]+", interest)
+    return words[0].lower() if words else "familiar"
+
+
+def demo_illustration_svg(subject, interest, caption, variation=0):
+    theme = demo_interest_word(interest)
+    topic = theme[:16].title()
+    subject_label = {
+        "Reading & Comprehension": "Reading",
+        "Grammar & Writing": "Writing",
+        "Spelling, Phonics & Vocabulary": "Phonics",
+        "Social Studies": "History",
+    }.get(subject, subject)
+    root = ET.Element(
+        "svg",
+        {
+            "viewBox": "0 0 320 180",
+            "width": "320",
+            "height": "180",
+        },
+    )
+
+    def add(parent, tag, attributes=None, text=None):
+        element = ET.SubElement(parent, tag, attributes or {})
+        if text is not None:
+            element.text = text
+        return element
+
+    add(root, "title", text=f"{topic} {subject} picture")
+    defs = add(root, "defs")
+    gradient = add(
+        defs,
+        "linearGradient",
+        {"id": "workbook-sky", "x1": "0%", "y1": "0%", "x2": "100%", "y2": "100%"},
+    )
+    add(gradient, "stop", {"offset": "0%", "stop-color": "#FFF1B8"})
+    add(gradient, "stop", {"offset": "100%", "stop-color": "#DDF5FF"})
+    add(
+        root,
+        "rect",
+        {
+            "x": "3",
+            "y": "3",
+            "width": "314",
+            "height": "174",
+            "rx": "24",
+            "fill": "url(#workbook-sky)",
+            "stroke": "#0F172A",
+            "stroke-width": "3",
+        },
+    )
+    add(
+        root,
+        "text",
+        {
+            "x": "20",
+            "y": "31",
+            "fill": "#0F172A",
+            "font-size": "15",
+            "font-weight": "bold",
+            "font-family": "Trebuchet MS",
+        },
+        f"{topic} {subject_label}",
+    )
+    theme_x = str(274 - (variation % 2) * 14)
+    if theme == "dinosaur":
+        add(root, "polygon", {"points": f"{theme_x},42 {int(theme_x) - 18},51 {theme_x},58", "fill": "#34D399", "stroke": "#0F172A", "stroke-width": "2"})
+        add(root, "ellipse", {"cx": theme_x, "cy": "51", "rx": "15", "ry": "9", "fill": "#86EFAC", "stroke": "#0F172A", "stroke-width": "2"})
+        add(root, "circle", {"cx": str(int(theme_x) + 10), "cy": "45", "r": "7", "fill": "#86EFAC", "stroke": "#0F172A", "stroke-width": "2"})
+        add(root, "circle", {"cx": str(int(theme_x) + 12), "cy": "44", "r": "1.5", "fill": "#0F172A"})
+    elif theme == "space":
+        add(root, "path", {"d": f"M{theme_x} 38 Q{int(theme_x) + 17} 48 {theme_x} 64 Q{int(theme_x) - 17} 48 {theme_x} 38 Z", "fill": "#F472B6", "stroke": "#0F172A", "stroke-width": "2"})
+        add(root, "circle", {"cx": theme_x, "cy": "50", "r": "4", "fill": "#E0F2FE", "stroke": "#0F172A", "stroke-width": "1"})
+        add(root, "polygon", {"points": f"{int(theme_x) - 5},62 {theme_x},72 {int(theme_x) + 5},62", "fill": "#F59E0B"})
+    elif theme == "game":
+        add(root, "rect", {"x": str(int(theme_x) - 23), "y": "41", "width": "46", "height": "25", "rx": "11", "fill": "#C4B5FD", "stroke": "#0F172A", "stroke-width": "2"})
+        add(root, "line", {"x1": str(int(theme_x) - 14), "y1": "53", "x2": str(int(theme_x) - 6), "y2": "53", "stroke": "#0F172A", "stroke-width": "3"})
+        add(root, "line", {"x1": str(int(theme_x) - 10), "y1": "49", "x2": str(int(theme_x) - 10), "y2": "57", "stroke": "#0F172A", "stroke-width": "3"})
+        add(root, "circle", {"cx": str(int(theme_x) + 12), "cy": "51", "r": "3", "fill": "#F472B6"})
+        add(root, "circle", {"cx": str(int(theme_x) + 18), "cy": "56", "r": "3", "fill": "#F59E0B"})
+    elif theme == "magic":
+        add(root, "line", {"x1": str(int(theme_x) - 12), "y1": "64", "x2": str(int(theme_x) + 12), "y2": "40", "stroke": "#7C3AED", "stroke-width": "5", "stroke-linecap": "round"})
+        add(root, "polygon", {"points": f"{theme_x},37 {int(theme_x) + 4},46 {int(theme_x) + 14},47 {int(theme_x) + 6},53 {int(theme_x) + 8},63 {theme_x},57 {int(theme_x) - 8},63 {int(theme_x) - 6},53 {int(theme_x) - 14},47 {int(theme_x) - 4},46", "fill": "#FDE68A", "stroke": "#0F172A", "stroke-width": "2"})
+    elif theme == "animal":
+        for offset_x, offset_y, radius in ((0, 54, 7), (-10, 43, 4), (0, 39, 4), (10, 43, 4)):
+            add(root, "circle", {"cx": str(int(theme_x) + offset_x), "cy": str(offset_y), "r": str(radius), "fill": "#F9A8D4", "stroke": "#0F172A", "stroke-width": "2"})
+    else:
+        add(root, "circle", {"cx": theme_x, "cy": "51", "r": "15", "fill": "#FDE68A", "stroke": "#0F172A", "stroke-width": "2"})
+        add(root, "polygon", {"points": f"{theme_x},39 {int(theme_x) + 4},48 {int(theme_x) + 14},50 {int(theme_x) + 6},57 {int(theme_x) + 8},66 {theme_x},61 {int(theme_x) - 8},66 {int(theme_x) - 6},57 {int(theme_x) - 14},50 {int(theme_x) - 4},48", "fill": "#F472B6"})
+
+    if subject == "Math":
+        numbers = [int(value) for value in re.findall(r"\d+", caption)[:2]]
+        groups = [min(value, 6) for value in numbers] or [3, 2]
+        for group_index, count in enumerate(groups[:2]):
+            color = "#7C3AED" if group_index == 0 else "#0891B2"
+            for dot_index in range(count):
+                add(
+                    root,
+                    "circle",
+                    {
+                        "cx": str(58 + group_index * 105 + (dot_index % 3) * 23),
+                        "cy": str(76 + (dot_index // 3) * 23),
+                        "r": "8",
+                        "fill": color,
+                        "stroke": "#FFFFFF",
+                        "stroke-width": "2",
+                    },
+                )
+        add(root, "line", {"x1": "38", "y1": "145", "x2": "282", "y2": "145", "stroke": "#0F172A", "stroke-width": "3"})
+        for tick in range(6):
+            x_position = 48 + tick * 43
+            add(root, "line", {"x1": str(x_position), "y1": "139", "x2": str(x_position), "y2": "151", "stroke": "#0F172A", "stroke-width": "2"})
+    elif subject == "Reading & Comprehension":
+        add(root, "path", {"d": "M48 72 Q93 59 143 78 L143 145 Q94 126 48 142 Z", "fill": "#FFFFFF", "stroke": "#7C3AED", "stroke-width": "4"})
+        add(root, "path", {"d": "M143 78 Q194 59 269 72 L269 142 Q194 126 143 145 Z", "fill": "#FFF7ED", "stroke": "#7C3AED", "stroke-width": "4"})
+        for y_position in (91, 108, 125):
+            add(root, "line", {"x1": "65", "y1": str(y_position), "x2": "125", "y2": str(y_position), "stroke": "#38BDF8", "stroke-width": "4"})
+            add(root, "line", {"x1": "162", "y1": str(y_position), "x2": "245", "y2": str(y_position), "stroke": "#F472B6", "stroke-width": "4"})
+    elif subject == "Grammar & Writing":
+        for index, (word, color) in enumerate(
+            (("WHO", "#BFDBFE"), ("DOES", "#BBF7D0"), ("WHAT", "#FBCFE8"))
+        ):
+            x_position = 26 + index * 98
+            add(root, "rect", {"x": str(x_position), "y": "89", "width": "88", "height": "42", "rx": "12", "fill": color, "stroke": "#0F172A", "stroke-width": "2"})
+            add(root, "text", {"x": str(x_position + 44), "y": "116", "text-anchor": "middle", "fill": "#0F172A", "font-size": "16", "font-weight": "bold"}, word)
+    elif subject == "Spelling, Phonics & Vocabulary":
+        caption_text = caption.casefold()
+        word = next(
+            (word for word in ("brave", "ship", "cat", "said") if word in caption_text),
+            "CAT",
+        ).upper()
+        tile_width = 42
+        tile_gap = 8
+        start_x = (320 - (len(word) * tile_width + (len(word) - 1) * tile_gap)) // 2
+        for index, letter in enumerate(word):
+            x_position = start_x + index * (tile_width + tile_gap)
+            fill = "#FDE68A" if letter in "AEIOU" else "#BFDBFE"
+            add(root, "rect", {"x": str(x_position), "y": "78", "width": str(tile_width), "height": "57", "rx": "9", "fill": fill, "stroke": "#0F172A", "stroke-width": "3"})
+            add(root, "text", {"x": str(x_position + tile_width // 2), "y": "115", "text-anchor": "middle", "fill": "#0F172A", "font-size": "24", "font-weight": "bold"}, letter)
+    elif subject == "Science":
+        add(root, "circle", {"cx": "82", "cy": "91", "r": "22", "fill": "#FBBF24", "stroke": "#0F172A", "stroke-width": "2"})
+        add(root, "path", {"d": "M82 115 L82 147 M82 130 Q54 112 52 99 M82 129 Q106 108 112 96", "fill": "none", "stroke": "#15803D", "stroke-width": "6", "stroke-linecap": "round"})
+        add(root, "path", {"d": "M197 75 C177 96 177 111 197 119 C217 111 217 96 197 75 Z", "fill": "#38BDF8", "stroke": "#0369A1", "stroke-width": "3"})
+        add(root, "line", {"x1": "137", "y1": "112", "x2": "165", "y2": "112", "stroke": "#7C3AED", "stroke-width": "4"})
+        add(root, "polygon", {"points": "165,105 178,112 165,119", "fill": "#7C3AED"})
+    elif subject == "Social Studies":
+        add(root, "line", {"x1": "42", "y1": "118", "x2": "278", "y2": "118", "stroke": "#7C3AED", "stroke-width": "6", "stroke-linecap": "round"})
+        for index, (x_position, label, color) in enumerate(
+            ((66, "FIRST", "#F472B6"), (160, "NEXT", "#38BDF8"), (254, "THEN", "#34D399"))
+        ):
+            add(root, "circle", {"cx": str(x_position), "cy": "118", "r": "16", "fill": color, "stroke": "#FFFFFF", "stroke-width": "3"})
+            add(root, "text", {"x": str(x_position), "y": "157", "text-anchor": "middle", "fill": "#0F172A", "font-size": "12", "font-weight": "bold"}, label)
+    else:
+        add(root, "path", {"d": "M84 82 Q117 70 151 83 L151 145 Q117 132 84 144 Z", "fill": "#FFFFFF", "stroke": "#7C3AED", "stroke-width": "4"})
+        add(root, "path", {"d": "M151 83 Q184 70 218 82 L218 144 Q184 132 151 145 Z", "fill": "#FFF7ED", "stroke": "#7C3AED", "stroke-width": "4"})
+        for y_position in (98, 114, 130):
+            add(root, "line", {"x1": "98", "y1": str(y_position), "x2": "137", "y2": str(y_position), "stroke": "#38BDF8", "stroke-width": "4"})
+            add(root, "line", {"x1": "165", "y1": str(y_position), "x2": "204", "y2": str(y_position), "stroke": "#F472B6", "stroke-width": "4"})
+
+    add(root, "circle", {"cx": "288", "cy": "148", "r": "7", "fill": "#F472B6"})
+    svg_markup = ET.tostring(root, encoding="unicode", short_empty_elements=True)
+    return sanitize_svg(svg_markup)
+
+
+def demo_question_guidance(question, grade, interest, subject):
+    theme = demo_interest_word(interest)
+    question_text = question["question"].casefold()
+    spelling_subject = subject == "Spelling, Phonics & Vocabulary"
+    vocabulary_question = spelling_subject and any(
+        word in question_text
+        for word in ("brave", "synonym", "meaning", "definition")
+    )
+    early_reader = grade in ("Kindergarten", "1st Grade")
+    if early_reader:
+        hint_two = {
+            "Math": (
+                f"Picture {theme} toys in your mind. "
+                "Count them slowly, one by one."
+            ),
+            "Reading & Comprehension": (
+                f"Picture a {theme} tale in your mind. "
+                "Find one clue from the story."
+            ),
+            "Grammar & Writing": (
+                f"Build a short {theme} sentence. "
+                "Find what the subject does."
+            ),
+            "Spelling, Phonics & Vocabulary": (
+                (
+                    f"Think about a brave {theme} hero. "
+                    "Find a word with like meaning."
+                )
+                if vocabulary_question
+                else (
+                    f"Tap each sound like {theme} steps. "
+                    "Say the sounds, one by one."
+                )
+            ),
+            "Science": (
+                f"Picture a {theme} test in your mind. "
+                "Notice what changes after the test."
+            ),
+            "Social Studies": (
+                f"Put events on a {theme} timeline. "
+                "Find the event that comes first."
+            ),
+        }
+        hint_three_steps = {
+            "Math": (
+                "Read both numbers very carefully.",
+                "Start with the first number.",
+                "Follow each counting clue slowly.",
+                "Compare your count to each choice.",
+            ),
+            "Reading & Comprehension": (
+                "Read the question once more.",
+                "Find a clue from the story.",
+                "Match it to one story detail.",
+                "Pick the detail that best fits.",
+            ),
+            "Grammar & Writing": (
+                "Read the whole sentence aloud.",
+                "Find what the question asks.",
+                "Use sentence clues to spot the word.",
+                "Compare the choices and choose.",
+            ),
+            "Spelling & Vocabulary": (
+                (
+                    "Read the sentence around the word.",
+                    "Think about what the word means.",
+                    "Find a word with the same meaning.",
+                    "Choose the best fitting word.",
+                )
+                if vocabulary_question
+                else (
+                    "Say each sound in the word.",
+                    "Tap each sound you hear.",
+                    "Match sounds to the letters.",
+                    "Choose the spelling that fits.",
+                )
+            ),
+            "Science": (
+                "Name what happened at the start.",
+                "Notice what changed right afterward.",
+                "Match the cause to its effect.",
+                "Choose the result the test shows.",
+            ),
+            "Social Studies": (
+                "Find the event that came first.",
+                "Place each later event in order.",
+                "Compare the timeline with each choice.",
+                "Choose the event that fits best.",
+            ),
+        }
+        another_way = {
+            "Math": (
+                f"Draw {theme} stars for both numbers. "
+                "Count every star one by one."
+            ),
+            "Reading & Comprehension": (
+                f"Picture a {theme} story in your mind. "
+                "Find one clue from the story. "
+                "Match it to a helpful detail."
+            ),
+            "Grammar & Writing": (
+                f"Make a sentence about a {theme} friend. "
+                "Find who or what acts. "
+                "Then find the action word."
+            ),
+            "Spelling & Vocabulary": (
+                (
+                    f"Picture a brave {theme} hero. "
+                    "Find a word that means brave."
+                )
+                if vocabulary_question
+                else (
+                    f"Use some {theme} letter tiles. "
+                    "Say every sound you hear. "
+                    "Put the tiles in sound order."
+                )
+            ),
+            "Science": (
+                f"Picture a {theme} test in your mind. "
+                "Watch what happens at the start. "
+                "Name the change you can see."
+            ),
+            "Social Studies": (
+                f"Picture a {theme} timeline in your mind. "
+                "Find the event that happens first. "
+                "Put the next event after it."
+            ),
+        }
+        opening_hint = f"Your hard work helps you learn. Think of a {theme} clue."
+    else:
+        hint_two = {
+            "Math": (
+                f"Imagine {theme} toys as counters. "
+                "Count them one by one."
+            ),
+            "Reading & Comprehension": (
+                f"Use a {theme} story clue. Match it to a detail."
+            ),
+            "Grammar & Writing": (
+                f"Build a {theme} sentence. Find its action."
+            ),
+            "Spelling, Phonics & Vocabulary": (
+                (
+                    f"Picture a {theme} hero. Find a synonym."
+                )
+                if vocabulary_question
+                else f"Tap each sound like {theme} steps."
+            ),
+            "Science": (
+                f"Picture a {theme} test. Notice what changes."
+            ),
+            "Social Studies": (
+                f"Place events on a {theme} timeline. Find what comes first."
+            ),
+        }
+        hint_three_steps = {
+            "Math": (
+                "Read both numbers carefully.",
+                "Start with the first number.",
+                "Follow the counting clue slowly.",
+                "Compare your count with each choice.",
+            ),
+            "Reading & Comprehension": (
+                "Read the question once more.",
+                "Find a clue in the story.",
+                "Match that clue to a story detail.",
+                "Choose the detail that best fits.",
+            ),
+            "Grammar & Writing": (
+                "Read the whole sentence aloud.",
+                "Find what the question asks.",
+                "Use sentence clues to spot the word.",
+                "Compare choices and pick the best fit.",
+            ),
+            "Spelling & Vocabulary": (
+                (
+                    "Read the sentence around the word.",
+                    "Think about what the word means.",
+                    "Find a word with similar meaning.",
+                    "Choose the meaning that fits best.",
+                )
+                if vocabulary_question
+                else (
+                    "Say the word slowly.",
+                    "Tap each sound you hear.",
+                    "Match each sound to its letter.",
+                    "Choose the spelling that fits.",
+                )
+            ),
+            "Science": (
+                "Name what happened at the start.",
+                "Notice what changed afterward.",
+                "Match the cause to its effect.",
+                "Choose the result the test shows.",
+            ),
+            "Social Studies": (
+                "Find the earliest event.",
+                "Put later events in order.",
+                "Compare the timeline with each choice.",
+                "Choose the event that fits.",
+            ),
+        }
+        another_way = {
+            "Math": (
+                f"Draw {theme} stars for both numbers. "
+                "Count the stars one by one."
+            ),
+            "Reading & Comprehension": (
+                f"Picture a {theme} story in your mind. "
+                "Find one clue in the story. "
+                "Match it to a helpful detail."
+            ),
+            "Grammar & Writing": (
+                f"Make a sentence about {theme}. "
+                "Find who or what acts. "
+                "Then find the action word."
+            ),
+            "Spelling & Vocabulary": (
+                f"Picture a {theme} hero in trouble. "
+                "Find a word with a similar meaning."
+                if vocabulary_question
+                else (
+                    f"Use {theme} letter tiles. "
+                    "Say every sound you hear. "
+                    "Put the tiles in order."
+                )
+            ),
+            "Science": (
+                f"Picture a {theme} test in your mind. "
+                "Watch what happens at the start. "
+                "Then name the change you see."
+            ),
+            "Social Studies": (
+                f"Picture a {theme} timeline in your mind. "
+                "Find the event that happens first. "
+                "Then place the next event after."
+            ),
+        }
+        opening_hint = f"Nice try! Look for a {theme} clue."
+
+    guidance_key = "Spelling & Vocabulary" if spelling_subject else subject
+    hint_two = hint_two[subject]
+    hint_three = "\n".join(
+        [
+            f"1. Picture a {theme} scene in your mind.",
+            *(
+                f"{step_number}. {step}"
+                for step_number, step in enumerate(hint_three_steps[guidance_key], 2)
+            ),
+        ]
+    )
+    another_way_key = "Spelling & Vocabulary" if spelling_subject else subject
+    wrong_index = next(
+        option_index
+        for option_index in range(len(question["options"]))
+        if option_index != question["correct_index"]
+    )
+    return {
+        **question,
+        "hints": [
+            {
+                "text": opening_hint,
+                "eliminate_option_index": wrong_index,
+            },
+            {"text": hint_two},
+            {"text": hint_three},
+        ],
+        "another_way": another_way[another_way_key],
+    }
+
+
+def demo_lesson_for_subject(subject, grade, interest):
+    actual_subject = "Math" if subject == "Auto-Detect" else subject
+    if actual_subject == "Math":
+        sample_interest = interest or "dinosaurs"
+        questions = [
+            {
+                **question,
+                "question": question["question"].replace("{interest}", sample_interest),
+            }
+            for question in DEMO_LESSON["questions"]
+        ]
+        worksheet_problems = [
+            {
+                **problem,
+                "question": problem["question"].replace("{interest}", sample_interest),
+            }
+            for problem in DEMO_LESSON["worksheet_problems"]
+        ]
+        visual_diagram = {
+            "kind": "number_line",
+            "title": "Count on from eight",
+            "items": [
+                {"label": "Start", "text": "8", "category": "number"},
+                {"label": "Jump +2", "text": "10", "category": "number"},
+                {"label": "Jump +3", "text": "?", "category": "unknown"},
+            ],
+        }
+        home_activity = ""
+    else:
+        demo_subject = (
+            demo_spelling_data_for_grade(grade)
+            if actual_subject == "Spelling, Phonics & Vocabulary"
+            else DEMO_SUBJECT_DATA[actual_subject]
+        )
+        questions = [dict(question) for question in demo_subject["questions"]]
+        worksheet_problems = [
+            dict(problem) for problem in demo_subject["worksheet_problems"]
+        ]
+        visual_diagram = {
+            **demo_subject["visual_diagram"],
+            "items": [
+                dict(item) for item in demo_subject["visual_diagram"]["items"]
+            ],
+        }
+        home_activity = demo_subject["home_activity"]
+
+    questions = [
+        demo_question_guidance(question, grade, interest, actual_subject)
+        for question in questions
+    ]
+    visual_diagram["illustration_svg"] = demo_illustration_svg(
+        actual_subject,
+        interest,
+        visual_diagram["title"],
+    )
+    for index, question in enumerate(questions):
+        question["illustration_svg"] = demo_illustration_svg(
+            actual_subject,
+            interest,
+            question["question"],
+            index + 1,
+        )
+    for index, problem in enumerate(worksheet_problems):
+        problem["illustration_svg"] = demo_illustration_svg(
+            actual_subject,
+            interest,
+            problem["question"],
+            index + 4,
+        )
+
+    return {
+        "subject": actual_subject,
+        "explanation": demo_explanation_for_subject(grade, actual_subject),
+        "visual_diagram": visual_diagram,
+        "home_activity": home_activity,
+        "parent_cheat_sheet": dict(DEMO_PARENT_CHEAT_SHEETS[actual_subject]),
+        "questions": questions,
+        "worksheet_problems": worksheet_problems,
+        "celebration_emojis": demo_celebration_emojis(interest),
+    }
+
+
+def make_celebration_burst(celebration_emojis):
+    emoji_particles = []
+    for index, (x, y) in enumerate(EMOJI_BURST_POSITIONS):
+        icon = html.escape(celebration_emojis[index % len(celebration_emojis)])
+        emoji_particles.append(
+            f'<span class="burst-emoji" style="--x:{x}vw;--y:{y}vh;'
+            f'--delay:{(index % 4) * 0.035}s;--turn:{(index * 47) % 360}deg">'
+            f"{icon}</span>"
+        )
+
+    confetti_colors = ("#ff6b6b", "#ffd93d", "#6bcB77", "#4d96ff", "#c77dff")
+    confetti_particles = []
+    for index in range(32):
+        left = (index * 37) % 100
+        drift = ((index % 9) - 4) * 2
+        color = confetti_colors[index % len(confetti_colors)]
+        confetti_particles.append(
+            f'<span class="burst-confetti" style="--left:{left}%;--drift:{drift}vw;'
+            f'--color:{color};--delay:{(index % 8) * 0.035}s"></span>'
+        )
+
+    return (
+        '<div class="celebration-burst" aria-hidden="true">'
+        + "".join(confetti_particles)
+        + "".join(emoji_particles)
+        + "</div>"
+    )
+
+
+def make_retry_feedback(hint, attempt_number, eliminated_option=None):
+    eliminated_choice = ""
+    if eliminated_option:
+        eliminated_choice = (
+            '<p class="eliminated-choice"><strong>Cross off this choice:</strong> '
+            f"{html.escape(eliminated_option)}</p>"
+        )
+    return (
+        '<div class="retry-card">'
+        f"<strong>Helpful Hint {attempt_number} of 3</strong>"
+        f'<p class="hint-copy">{html.escape(hint)}</p>'
+        f"{eliminated_choice}"
+        "</div>"
+    )
+
+
+def make_worksheet(
+    worksheet_problems,
+    grade,
+    interest,
+    child_name="",
+    subject="Math",
+    homework_analysis=None,
+    parent_cheat_sheet=None,
+    print_version=KID_ONLY_PRINT_VERSION,
+    main_illustration_svg=None,
+):
+    if print_version not in PRINT_VERSION_OPTIONS:
+        raise ValueError("Choose a supported printable worksheet version.")
+
+    problem_items = []
+    for problem in worksheet_problems:
+        question_class = (
+            "problem-prompt math-equation"
+            if "equation" in problem["format"].casefold()
+            else "problem-prompt"
+        )
+        problem_items.append(
+            "<li class='worksheet-problem'>"
+            f"<div class='problem-art'>{sanitize_svg(problem['illustration_svg'])}</div>"
+            "<div class='problem-content'>"
+            f"<div class='{question_class}'>{html.escape(problem['question'])}</div>"
+            "<div class='answer-box'><strong>Show your thinking</strong>"
+            "<span class='work-space'></span></div>"
+            "</div></li>"
+        )
+    problem_items = "\n".join(problem_items)
+    safe_grade = html.escape(grade)
+    safe_interest = html.escape(interest or "Everyday Adventures")
+    safe_child_name = html.escape(child_name.strip())
+    safe_subject = html.escape(subject)
+    if main_illustration_svg is None:
+        main_illustration_svg = demo_illustration_svg(subject, interest, subject)
+    main_illustration_svg = sanitize_svg(main_illustration_svg)
+    parent_page = ""
+    parent_page_styles = ""
+    if print_version == PARENT_PRINT_VERSION:
+        if not isinstance(parent_cheat_sheet, dict):
+            raise ValueError("The parent version needs a validated parent cheat sheet.")
+        answer_items = "\n".join(
+            f"<li>{html.escape(problem['answer'])}</li>"
+            for problem in worksheet_problems
+        )
+        common_mistakes = "\n".join(
+            f"<li>{html.escape(mistake)}</li>"
+            for mistake in parent_cheat_sheet["common_mistakes_to_watch_for"]
+        )
+        analysis_summary = (
+            '<p class="details"><strong>Subject:</strong> '
+            f'{html.escape(subject)} &nbsp; | &nbsp; <strong>Practice theme:</strong> '
+            f'{safe_interest}</p>'
+        )
+        if homework_analysis:
+            analysis_summary += (
+                '<p class="details"><strong>Practice focus:</strong> '
+                f'{html.escape(homework_analysis["core_skill"])}'
+                f' &nbsp; | &nbsp; <strong>Difficulty:</strong> '
+                f'{html.escape(homework_analysis["difficulty_level"])}'
+                f' &nbsp; | &nbsp; <strong>Format:</strong> '
+                f'{html.escape(homework_analysis["format"])}</p>'
+            )
+        parent_page = f"""
+  <section class="parent-page">
+    <h2>Parent Answer Key</h2>
+    <ol>
+      {answer_items}
+    </ol>
+    <section class="parent-cheat-sheet">
+      <h2>Parent Cheat Sheet</h2>
+      {analysis_summary}
+      <h3>How Schools Teach This</h3>
+      <p>{html.escape(parent_cheat_sheet["how_schools_teach_this"])}</p>
+      <h3>Common Mistakes to Watch For</h3>
+      <ul>
+        {common_mistakes}
+      </ul>
+    </section>
+  </section>"""
+        parent_page_styles = """
+    .parent-page { page-break-before: always; break-before: page; }
+    @media print {
+      .parent-page { page-break-before: always; break-before: page; }
+    }
+"""
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>StudyPal Worksheet</title>
+  <style>
+    @page {{ margin: 0.7in; }}
+    * {{ box-sizing: border-box; }}
+    body {{ color: #0F172A; font: 16px/1.5 Arial, sans-serif; margin: 2rem auto; max-width: 760px; }}
+    h1 {{ color: #0F172A; margin: 0 0 0.2rem; }}
+    h2 {{ color: #0F172A; margin-top: 2rem; }}
+    h3 {{ color: #0F172A; margin-bottom: 0.25rem; }}
+    .details {{ color: #0F172A; }}
+    .worksheet-banner {{
+      align-items: center;
+      background: linear-gradient(115deg, #fde68a, #fbcfe8 52%, #bfdbfe);
+      border: 3px solid #7c3aed;
+      border-radius: 22px;
+      display: grid;
+      gap: 1rem;
+      grid-template-columns: 1.2fr 0.8fr;
+      margin: 1rem 0;
+      padding: 1rem 1.25rem;
+    }}
+    .workbook-kicker {{ font-size: 0.78rem; font-weight: 900; letter-spacing: 0.11em; text-transform: uppercase; }}
+    .subject-pill {{ background: #ffffff; border: 2px solid #0F172A; border-radius: 999px; display: inline-block; font-weight: 800; margin-top: 0.35rem; padding: 0.2rem 0.7rem; }}
+    .banner-art {{ background: rgba(255,255,255,0.65); border: 2px solid #ffffff; border-radius: 16px; padding: 0.25rem; }}
+    .worksheet-header {{ background: #fffdf6; border: 2px solid #f59e0b; border-radius: 16px; margin: 1.25rem 0; padding: 1rem; }}
+    .header-grid {{ display: grid; gap: 0.75rem 1rem; grid-template-columns: 2fr 1fr; }}
+    .header-field {{ border-bottom: 2px solid #94a3b8; min-height: 1.8rem; }}
+    .score-box {{ background: #fef3c7; border: 2px solid #d97706; border-radius: 10px; font-weight: 800; min-height: 2rem; padding: 0.45rem; }}
+    .worksheet-problems {{ list-style-position: outside; padding-left: 1.6rem; }}
+    .worksheet-problem {{
+      align-items: start;
+      background: #ffffff;
+      border: 2px solid #c4b5fd;
+      border-left: 8px solid #8b5cf6;
+      border-radius: 16px;
+      display: grid;
+      gap: 0.85rem;
+      grid-template-columns: minmax(100px, 0.32fr) 1fr;
+      margin: 0.8rem 0;
+      padding: 0.8rem;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }}
+    .worksheet-problem:nth-child(even) {{ border-left-color: #0ea5e9; }}
+    .problem-art {{ background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 12px; padding: 0.2rem; }}
+    .problem-prompt {{ color: #0F172A; font-weight: 700; }}
+    .math-equation {{ display: block; font: 900 1.55rem/1.35 "Cambria Math", "STIX Two Math", serif; }}
+    .answer-box {{ background: #fffdf6; border: 2px dashed #f59e0b; border-radius: 12px; margin-top: 0.6rem; padding: 0.5rem 0.7rem; }}
+    .work-space {{
+      background: repeating-linear-gradient(to bottom, transparent 0, transparent calc(0.28in - 1px), #94a3b8 calc(0.28in - 1px), #94a3b8 0.28in);
+      display: block;
+      height: 0.84in;
+      margin-top: 0.35rem;
+    }}
+    .parent-cheat-sheet {{ border-top: 3px dashed #8b5cf6; margin-top: 2rem; padding-top: 0.5rem; }}
+    @media (max-width: 600px) {{
+      .worksheet-banner {{ grid-template-columns: 1fr; }}
+      .worksheet-problem {{ grid-template-columns: 1fr; }}
+    }}
+    @media print {{
+      body {{ margin: 0; max-width: none; }}
+      * {{ -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }}
+    }}
+    {parent_page_styles}
+  </style>
+</head>
+<body>
+  <div class="worksheet-banner">
+    <div>
+      <div class="workbook-kicker">StudyPal illustrated workbook</div>
+      <h1>Let's practice together!</h1>
+      <span class="subject-pill">{safe_subject}</span>
+    </div>
+    <div class="banner-art">{main_illustration_svg}</div>
+  </div>
+  <div class="worksheet-header">
+    <h2>StudyPal Worksheet</h2>
+    <div class="header-grid">
+      <div class="header-field"><strong>Name:</strong> {safe_child_name or "______________________________"}</div>
+      <div class="header-field"><strong>Date:</strong> __________________</div>
+      <div class="header-field"><strong>Grade:</strong> {safe_grade}</div>
+      <div class="score-box">Score / Stars: ______ / ______</div>
+    </div>
+  </div>
+  <ol class="worksheet-problems">
+    {problem_items}
+  </ol>
+  {parent_page}
+</body>
+</html>"""
+
+
+st.set_page_config(page_title="StudyPal", page_icon="")
+try:
+    configured_api_key = st.secrets.get("GEMINI_API_KEY", "")
+except StreamlitSecretNotFoundError as exc:
+    if exc.error_id != "no-secrets-found":
+        raise
+    configured_api_key = ""
+
+session_defaults = {
+    "lesson": None,
+    "quiz_feedback": {},
+    "attempts": {},
+    "alternate_explanations": {},
+    "worksheet_html": None,
+    "worksheet_print_version": KID_ONLY_PRINT_VERSION,
+    "child_profiles": {},
+    "homework_history": [],
+    "subjects_practiced": [],
+    "problems_completed": 0,
+    "pending_homework_history_id": None,
+    "active_profile": None,
+    "child_name": "",
+    "child_grade": "Kindergarten",
+    "child_interest": "",
+    "demo_mode": False,
+    "api_key": configured_api_key or "",
+}
+for key, default in session_defaults.items():
+    if key not in st.session_state:
+        st.session_state[key] = default
+
+today = date.today().isoformat()
+if st.session_state.get("stars_earned_date") != today:
+    st.session_state.stars_earned_date = today
+    st.session_state.stars_earned_today = 0
+elif "stars_earned_today" not in st.session_state:
+    st.session_state.stars_earned_today = 0
+if st.session_state.get("study_snapshot_date") != today:
+    st.session_state.study_snapshot_date = today
+    st.session_state.problems_completed = 0
+    st.session_state.subjects_practiced = []
+
+pending_history_id = st.session_state.pop("pending_homework_history_id", None)
+if pending_history_id:
+    history_entry = next(
+        (
+            entry
+            for entry in st.session_state.homework_history
+            if entry["id"] == pending_history_id
+        ),
+        None,
+    )
+    if history_entry is not None:
+        st.session_state.lesson = history_entry["lesson"]
+        st.session_state.child_name = history_entry["child_name"]
+        st.session_state.child_grade = history_entry["grade"]
+        st.session_state.child_interest = history_entry["interest"]
+        st.session_state.lesson_subject = history_entry["selected_subject"]
+        profile_key = history_entry["child_name"].casefold()
+        st.session_state.active_profile = (
+            profile_key if profile_key in st.session_state.child_profiles else None
+        )
+        st.session_state.quiz_feedback = {}
+        st.session_state.attempts = {}
+        st.session_state.alternate_explanations = {}
+        st.session_state.worksheet_html = None
+        for question_number in range(1, 4):
+            st.session_state.pop(f"quiz_choice_{question_number}", None)
+
+
+def record_homework_history(lesson, selected_subject, grade, interest, child_name):
+    homework_analysis = lesson.get("homework_analysis", {})
+    if not isinstance(homework_analysis, dict):
+        homework_analysis = {}
+    core_skill = homework_analysis.get("core_skill")
+    if not isinstance(core_skill, str) or not core_skill.strip():
+        core_skill = "Practice lesson"
+    entry = {
+        "id": str(time.time_ns()),
+        "lesson": lesson,
+        "subject": lesson["subject"],
+        "core_skill": core_skill.strip(),
+        "grade": grade,
+        "interest": sanitize_personal_information(interest.strip()),
+        "child_name": child_name.strip(),
+        "selected_subject": selected_subject,
+        "created_at": time.strftime("%b %d, %I:%M %p"),
+    }
+    st.session_state.homework_history = [
+        entry,
+        *st.session_state.homework_history,
+    ][:5]
+    st.session_state.problems_completed += 1
+    subjects_practiced = list(st.session_state.subjects_practiced)
+    if entry["subject"] not in subjects_practiced:
+        subjects_practiced.append(entry["subject"])
+    st.session_state.subjects_practiced = subjects_practiced
+
+st.markdown(
+    """
+    <style>
+      @keyframes happy-bounce {
+        0%, 100% { transform: translateY(0) rotate(-1deg); }
+        50% { transform: translateY(-7px) rotate(1deg); }
+      }
+      @keyframes emoji-burst {
+        0% {
+          opacity: 0;
+          transform: translate(-50%, -50%) scale(0.25) rotate(0deg);
+        }
+        12% { opacity: 1; }
+        100% {
+          opacity: 0;
+          transform: translate(calc(-50% + var(--x)), calc(-50% + var(--y)))
+            scale(1.25) rotate(var(--turn));
+        }
+      }
+      @keyframes confetti-fall {
+        0% { opacity: 0; transform: translate3d(0, -8vh, 0) rotate(0deg); }
+        8% { opacity: 1; }
+        100% {
+          opacity: 0;
+          transform: translate3d(var(--drift), 110vh, 0) rotate(720deg);
+        }
+      }
+      html, body {
+        background-color: #f8fafc !important;
+        color: #0f172a !important;
+        color-scheme: light !important;
+      }
+      .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
+        background-color: #f8fafc !important;
+        background-image: linear-gradient(145deg, #fff8df 0%, #fff1f6 52%, #eaf8ff 100%) !important;
+        color: #0f172a !important;
+        color-scheme: light !important;
+      }
+      [data-testid="stHeader"] {
+        background-color: rgba(248, 250, 252, 0.96) !important;
+      }
+      [data-testid="stAppViewContainer"] {
+        color-scheme: light !important;
+      }
+      [data-testid="stSidebar"] {
+        background: #fffaf0 !important;
+        color: #0f172a !important;
+        color-scheme: light !important;
+      }
+      [data-testid="stExpander"] details > summary {
+        background: linear-gradient(100deg, #e0f2fe, #fce7f3) !important;
+        border: 2px solid #0284c7 !important;
+        border-radius: 14px !important;
+        color: #0f172a !important;
+      }
+      [data-testid="stExpander"] details > summary *,
+      [data-testid="stExpander"] [data-testid="stExpanderDetails"] * {
+        color: #0f172a !important;
+        -webkit-text-fill-color: #0f172a !important;
+      }
+      [data-testid="stExpander"] [data-testid="stExpanderDetails"] {
+        background: #ffffff !important;
+        border: 1px solid #bfdbfe;
+        border-radius: 0 0 14px 14px;
+      }
+      .stApp, .stApp button, .stApp input, .stApp textarea {
+        font-family: "Comic Sans MS", "Trebuchet MS", sans-serif;
+      }
+      .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6,
+      .stApp p, .stApp li, .stApp label,
+      .stApp [data-testid="stWidgetLabel"],
+      .stApp [data-testid="stWidgetLabel"] *,
+      .stApp [data-testid="stMarkdownContainer"],
+      .stApp [data-testid="stMarkdownContainer"] *,
+      .stApp [data-testid="stText"],
+      [data-testid="stVerticalBlockBorderWrapper"] {
+        color: #0f172a !important;
+      }
+      .stApp h1, [data-testid="stAppViewContainer"] h1,
+      .stApp [data-testid="stHeading"],
+      .stApp [data-testid="stHeading"] * {
+        color: #0f172a !important;
+        font-weight: 900 !important;
+        -webkit-text-fill-color: #0f172a !important;
+      }
+      .app-title {
+        color: #0f172a !important;
+        font-size: clamp(2.4rem, 6vw, 4rem) !important;
+        font-weight: 900 !important;
+        letter-spacing: -0.035em;
+        -webkit-text-fill-color: #0f172a !important;
+      }
+      .app-tagline {
+        color: #0f172a !important;
+        font-size: 1.05rem;
+        font-weight: 700;
+        margin-top: -0.65rem;
+      }
+      .workbook-hero {
+        align-items: center;
+        background: linear-gradient(115deg, #fde68a, #fbcfe8 52%, #bfdbfe);
+        border: 3px solid #7c3aed;
+        border-radius: 26px;
+        box-shadow: 0 10px 24px rgba(67, 55, 126, 0.13);
+        color: #0f172a !important;
+        display: grid;
+        gap: 1rem;
+        grid-template-columns: minmax(0, 1fr) minmax(180px, 0.72fr);
+        margin: 0.5rem 0 1rem;
+        padding: 1rem 1.25rem;
+      }
+      .workbook-hero-copy { color: #0f172a !important; }
+      .workbook-hero-copy strong {
+        color: #0f172a !important;
+        display: block;
+        font-size: clamp(1.25rem, 2.8vw, 1.8rem);
+        line-height: 1.2;
+      }
+      .hero-kicker {
+        background: #ffffff;
+        border: 2px solid #0f172a;
+        border-radius: 999px;
+        color: #0f172a !important;
+        display: inline-block;
+        font-size: 0.8rem;
+        font-weight: 900;
+        margin-bottom: 0.55rem;
+        padding: 0.2rem 0.7rem;
+      }
+      .hero-art {
+        background: rgba(255,255,255,0.68);
+        border: 2px solid #ffffff;
+        border-radius: 18px;
+        margin: 0;
+        padding: 0.25rem;
+      }
+      .hero-art svg, .illustration-card svg, .illustration-frame svg,
+      .banner-art svg {
+        display: block;
+        height: auto;
+        max-height: 230px;
+        width: 100%;
+      }
+      .workbook-section-banner {
+        align-items: center;
+        border: 2px solid #0f172a;
+        border-radius: 18px;
+        color: #0f172a !important;
+        display: flex;
+        gap: 0.85rem;
+        margin: 1.1rem 0 0.6rem;
+        padding: 0.7rem 1rem;
+      }
+      .lesson-section-banner { background: linear-gradient(100deg, #dbeafe, #ede9fe, #fce7f3); }
+      .practice-section-banner { background: linear-gradient(100deg, #dcfce7, #fef3c7, #ffedd5); }
+      .worksheet-section-banner { background: linear-gradient(100deg, #fbcfe8, #e0f2fe, #dcfce7); }
+      .section-banner-icon { font-size: 2rem; line-height: 1; }
+      .section-banner-copy { display: flex; flex-direction: column; }
+      .section-banner-kicker {
+        color: #0f172a !important;
+        font-size: 0.72rem;
+        font-weight: 900;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+      }
+      .section-banner-copy strong {
+        color: #0f172a !important;
+        font-size: 1.25rem;
+        line-height: 1.2;
+      }
+      .lesson-badges { display: flex; flex-wrap: wrap; gap: 0.55rem; margin: 0.4rem 0 0.8rem; }
+      .lesson-badge {
+        border: 2px solid #0f172a;
+        border-radius: 999px;
+        color: #0f172a !important;
+        font-size: 0.88rem;
+        font-weight: 900;
+        padding: 0.3rem 0.8rem;
+      }
+      .subject-badge { background: #fef3c7; }
+      .grade-badge { background: #dbeafe; }
+      .illustration-card {
+        border: 2px solid #93c5fd;
+        border-radius: 16px;
+        margin: 0;
+        padding: 0.25rem;
+      }
+      .practice-art { background: linear-gradient(135deg, #fff7ed, #eff6ff); }
+      .illustration-frame {
+        background: linear-gradient(125deg, #ffffff, #f8fafc);
+        border: 2px solid #bfdbfe;
+        border-radius: 18px;
+        margin: 0.75rem 0;
+        padding: 0.45rem;
+      }
+      .stApp input:not([type="checkbox"]):not([type="radio"]),
+      .stApp textarea,
+      .stApp [role="combobox"],
+      .stApp [data-baseweb="select"] {
+        background-color: #ffffff !important;
+        border-color: #cbd5e1 !important;
+        color: #0f172a !important;
+        color-scheme: light !important;
+        -webkit-text-fill-color: #0f172a !important;
+      }
+      .stApp input::placeholder, .stApp textarea::placeholder {
+        color: #475569 !important;
+        opacity: 1 !important;
+        -webkit-text-fill-color: #475569 !important;
+      }
+      .stApp input[type="checkbox"], .stApp input[type="radio"] {
+        accent-color: #4f46e5;
+        color-scheme: light !important;
+      }
+      [data-testid="stFileUploaderDropzone"] {
+        background-color: #E0F2FE !important;
+        border: 2px dashed #0284C7 !important;
+        border-radius: 12px !important;
+        color: #0F172A !important;
+        min-height: 0 !important;
+        padding: 0.35rem 0.6rem !important;
+      }
+      [data-testid="stFileUploaderDropzone"] * {
+        color: #0F172A !important;
+        -webkit-text-fill-color: #0F172A !important;
+      }
+      [data-testid="stFileUploader"] button {
+        background: linear-gradient(100deg, #4f46e5, #9333ea) !important;
+        border: 0 !important;
+        border-radius: 999px !important;
+        color: #ffffff !important;
+        font-weight: 800 !important;
+        -webkit-text-fill-color: #ffffff !important;
+      }
+      [data-testid="stFileUploader"] button * {
+        color: #ffffff !important;
+        -webkit-text-fill-color: #ffffff !important;
+      }
+      [data-testid="stFileUploader"] button:hover {
+        background: linear-gradient(100deg, #4338ca, #7e22ce) !important;
+      }
+      [data-testid="stDownloadButton"] button {
+        background: #6c5ce7 !important;
+        border: 0 !important;
+        border-radius: 999px !important;
+        color: #ffffff !important;
+        font-weight: 800 !important;
+        -webkit-text-fill-color: #ffffff !important;
+      }
+      [data-testid="stDownloadButton"] button * {
+        color: #ffffff !important;
+        -webkit-text-fill-color: #ffffff !important;
+      }
+      [data-testid="stDownloadButton"] button:hover {
+        background: #5848d6 !important;
+      }
+      [data-testid="stAlert"],
+      [data-testid="stAlertContainer"] {
+        background: #FEF2F2 !important;
+        border: 2px solid #FDA4AF !important;
+        border-radius: 14px !important;
+        color: #0F172A !important;
+        font-weight: 700 !important;
+      }
+      [data-testid="stAlert"] *,
+      [data-testid="stAlertContainer"] * {
+        color: #0F172A !important;
+        font-weight: 700 !important;
+        -webkit-text-fill-color: #0F172A !important;
+      }
+      [data-testid="stAlert"] svg,
+      [data-testid="stAlertContainer"] svg {
+        color: #0F172A !important;
+        fill: #0F172A !important;
+      }
+      .privacy-tip-card {
+        background: #E0F2FE !important;
+        border: 1px solid #0284C7;
+        border-radius: 12px;
+        color: #0F172A !important;
+        font-size: 0.9rem;
+        font-weight: 600;
+        line-height: 1.35;
+        margin: 0 0 0.4rem;
+        padding: 0.4rem 0.65rem;
+      }
+      .privacy-tip-card, .privacy-tip-card * {
+        color: #0F172A !important;
+        -webkit-text-fill-color: #0F172A !important;
+      }
+      .sidebar-snapshot,
+      .sidebar-privacy-card,
+      .sidebar-about-card {
+        border: 2px solid #0284c7;
+        border-radius: 14px;
+        color: #0f172a !important;
+        margin: 0.4rem 0 0.75rem;
+        padding: 0.65rem;
+      }
+      .sidebar-snapshot {
+        background: linear-gradient(130deg, #fff4bf, #e0f2fe);
+      }
+      .sidebar-snapshot-title {
+        font-size: 1rem;
+        font-weight: 900;
+        margin: 0 0 0.5rem;
+      }
+      .sidebar-snapshot-grid {
+        display: grid;
+        gap: 0.4rem;
+        grid-template-columns: 1fr 1fr;
+      }
+      .sidebar-snapshot-stat,
+      .sidebar-snapshot-subjects {
+        background: #ffffff;
+        border: 1px solid #bfdbfe;
+        border-radius: 10px;
+        padding: 0.45rem;
+      }
+      .sidebar-snapshot-stat span {
+        display: block;
+        font-size: 0.75rem;
+        font-weight: 700;
+        line-height: 1.2;
+      }
+      .sidebar-snapshot-stat strong {
+        display: block;
+        font-size: 1.35rem;
+        line-height: 1.1;
+      }
+      .sidebar-snapshot-subjects {
+        grid-column: 1 / -1;
+        font-size: 0.82rem;
+        line-height: 1.3;
+      }
+      .sidebar-snapshot,
+      .sidebar-snapshot *,
+      .sidebar-privacy-card,
+      .sidebar-privacy-card *,
+      .sidebar-about-card,
+      .sidebar-about-card * {
+        color: #0f172a !important;
+        -webkit-text-fill-color: #0f172a !important;
+      }
+      .sidebar-privacy-card {
+        background: #e0f2fe;
+        font-size: 0.82rem;
+        line-height: 1.35;
+      }
+      .sidebar-privacy-card p {
+        margin: 0.25rem 0 0;
+      }
+      .sidebar-about-card {
+        background: #ffffff;
+        border-color: #c4b5fd;
+        font-size: 0.82rem;
+        line-height: 1.35;
+        margin-bottom: 0;
+      }
+      .score-summary {
+        background: linear-gradient(110deg, #fff4bf, #ffebf2, #e6f7ff);
+        border: 2px solid #f1c84b;
+        border-radius: 18px;
+        color: #0f172a !important;
+        font-size: 1.15rem;
+        font-weight: 800;
+        margin: 0.4rem 0 0.7rem;
+        padding: 0.8rem 1rem;
+      }
+      .champion-banner {
+        background: linear-gradient(100deg, #fff0a8, #c8f7dc, #bff4ef);
+        border: 3px dashed #e2a900;
+        border-radius: 18px;
+        color: #0f172a !important;
+        font-size: 1.45rem;
+        font-weight: 900;
+        margin: 0.6rem 0;
+        padding: 0.8rem;
+        text-align: center;
+      }
+      [data-testid="stVerticalBlockBorderWrapper"] {
+        background: linear-gradient(145deg, #ffffff, #fff7ed) !important;
+        border: 2px solid #c4b5fd;
+        border-radius: 22px;
+        box-shadow: 0 8px 22px rgba(67, 55, 126, 0.08);
+        padding: 0.35rem 0.55rem;
+      }
+      .stButton > button, [data-testid="stFormSubmitButton"] > button {
+        background: linear-gradient(100deg, #ff7b78, #ffae46);
+        border: 0;
+        border-radius: 999px;
+        color: white !important;
+        font-weight: 800;
+        padding: 0.6rem 1.25rem;
+        transition: transform 120ms ease, box-shadow 120ms ease;
+      }
+      .stButton > button:hover, [data-testid="stFormSubmitButton"] > button:hover {
+        box-shadow: 0 5px 14px rgba(230, 105, 99, 0.3);
+        color: white !important;
+        transform: translateY(-2px);
+      }
+      .celebration {
+        animation: happy-bounce 1.1s ease-in-out infinite;
+        background: linear-gradient(100deg, #fff0a8, #ffc5e2, #bff4ef);
+        border: 3px dashed #ff8e52;
+        border-radius: 24px;
+        color: #0f172a !important;
+        font-size: clamp(1.7rem, 5vw, 2.7rem);
+        font-weight: 900;
+        margin: 1rem 0;
+        padding: 1.1rem;
+        text-align: center;
+        text-shadow: 1px 2px 0 white;
+      }
+      .retry-card {
+        background: linear-gradient(120deg, #fff1f2, #fff7ed, #eff6ff);
+        border: 2px solid #fb923c;
+        border-radius: 18px;
+        box-shadow: 0 5px 16px rgba(30, 41, 59, 0.1);
+        color: #0f172a !important;
+        margin-top: 0.9rem;
+        padding: 1rem 1.15rem;
+      }
+      .retry-card strong, .retry-card p {
+        color: #0f172a !important;
+      }
+      .retry-card strong { font-size: 1.12rem; }
+      .retry-card p { margin: 0.45rem 0 0; }
+      .retry-card .hint-copy { white-space: pre-line; }
+      .retry-card .eliminated-choice {
+        background: #ffffff;
+        border: 1px solid #fb923c;
+        border-radius: 10px;
+        padding: 0.55rem 0.7rem;
+      }
+      .alternate-explanation {
+        background: #e0f2fe;
+        border: 2px solid #0284c7;
+        border-radius: 16px;
+        color: #0f172a !important;
+        margin-top: 0.75rem;
+        padding: 0.85rem 1rem;
+        white-space: pre-line;
+      }
+      .st-key-kid_explanation [data-testid="stMarkdownContainer"] {
+        font-size: clamp(1.25rem, 2.2vw, 1.6rem) !important;
+        line-height: 1.8 !important;
+      }
+      .math-equation {
+        color: #0f172a !important;
+        font-family: "Cambria Math", "STIX Two Math", serif;
+        font-size: clamp(2rem, 4vw, 2.8rem);
+        font-weight: 900;
+        letter-spacing: 0.04em;
+        line-height: 1.35;
+        margin: 0.55rem 0 1rem;
+      }
+      .visual-diagram, .home-activity {
+        background: linear-gradient(135deg, #ffffff, #f3f7ff, #fff7ed) !important;
+        border: 2px solid #8b5cf6;
+        border-radius: 20px;
+        color: #0f172a !important;
+        margin: 0.75rem 0 1.25rem;
+        padding: 1rem;
+      }
+      .visual-title {
+        color: #0f172a !important;
+        display: block;
+        font-size: 1.12rem;
+        margin-bottom: 0.75rem;
+      }
+      .visual-items {
+        align-items: center;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.65rem;
+      }
+      .visual-item {
+        background: #f1f5f9;
+        border: 2px solid #cbd5e1;
+        border-radius: 14px;
+        color: #0f172a !important;
+        display: flex;
+        flex: 1 1 120px;
+        flex-direction: column;
+        gap: 0.25rem;
+        min-height: 3.8rem;
+        padding: 0.65rem 0.8rem;
+      }
+      .visual-item strong, .visual-label { color: #0f172a !important; }
+      .visual-label { font-size: 0.8rem; font-weight: 800; }
+      .visual-item.number { background: #e0f2fe; border-color: #38bdf8; }
+      .visual-item.unknown { background: #fef3c7; border-color: #f59e0b; }
+      .visual-item.clue { background: #fef3c7; border-color: #f59e0b; }
+      .visual-item.detail { background: #e0f2fe; border-color: #38bdf8; }
+      .visual-item.noun { background: #dbeafe; border-color: #3b82f6; }
+      .visual-item.verb { background: #dcfce7; border-color: #22c55e; }
+      .visual-item.adjective { background: #fce7f3; border-color: #ec4899; }
+      .visual-item.cause { background: #ffedd5; border-color: #f97316; }
+      .visual-item.effect { background: #dcfce7; border-color: #22c55e; }
+      .visual-item.test { background: #e0f2fe; border-color: #38bdf8; }
+      .visual-item.event { background: #ede9fe; border-color: #8b5cf6; }
+      .visual-item.letter, .visual-item.vowel { background: #fef3c7; border-color: #f59e0b; }
+      .visual-item.consonant { background: #dbeafe; border-color: #3b82f6; }
+      .visual-item.blend { background: #ede9fe; border-color: #8b5cf6; }
+      .visual-item.syllable { background: #dcfce7; border-color: #22c55e; }
+      .visual-item.word { background: #fef3c7; border-color: #f59e0b; }
+      .visual-item.meaning { background: #dbeafe; border-color: #3b82f6; }
+      .visual-item.example { background: #dcfce7; border-color: #22c55e; }
+      .visual-arrow { color: #6d28d9 !important; font-size: 1.6rem; font-weight: 900; }
+      .visual-items.sentence_parts .visual-item { flex: 0 1 auto; }
+      .visual-items.word-tiles { align-items: stretch; gap: 0.6rem; }
+      .visual-items.word-tiles .visual-item {
+        flex: 0 0 4.5rem;
+        min-width: 4.5rem;
+        min-height: 5rem;
+        text-align: center;
+      }
+      .visual-items.word-tiles .visual-item strong {
+        font-family: "Trebuchet MS", Arial, sans-serif;
+        font-size: 1.7rem;
+      }
+      .visual-items.word-chain .visual-item { flex: 1 1 9rem; }
+      .home-activity {
+        background: #f0fdf4 !important;
+        border-color: #22c55e;
+      }
+      .home-activity strong { color: #14532d !important; }
+      .st-key-kid_explanation blockquote {
+        background: #fef3c7 !important;
+        border-left: 5px solid #f59e0b;
+        border-radius: 12px;
+        margin: 1rem 0;
+        padding: 0.7rem 1rem;
+      }
+      .st-key-kid_explanation blockquote p {
+        color: #0f172a !important;
+        margin: 0;
+      }
+      .celebration-icons { font-size: 1.15em; letter-spacing: 0.12em; }
+      .celebration-burst {
+        inset: 0;
+        overflow: hidden;
+        pointer-events: none;
+        position: fixed;
+        z-index: 99999;
+      }
+      .burst-emoji {
+        animation: emoji-burst 1.9s cubic-bezier(0.16, 0.7, 0.25, 1) both;
+        animation-delay: var(--delay);
+        font-size: clamp(2rem, 4vw, 3.8rem);
+        left: 50%;
+        position: absolute;
+        top: 50%;
+      }
+      .burst-confetti {
+        animation: confetti-fall 2s ease-out both;
+        animation-delay: var(--delay);
+        background: var(--color);
+        border-radius: 3px;
+        height: 15px;
+        left: var(--left);
+        position: absolute;
+        top: -3vh;
+        width: 9px;
+      }
+      @media (max-width: 700px) {
+        .workbook-hero { grid-template-columns: 1fr; }
+        .hero-art { max-width: 280px; }
+        .workbook-section-banner { padding: 0.65rem 0.8rem; }
+        .section-banner-copy strong { font-size: 1.08rem; }
+      }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+with st.sidebar:
+    st.markdown("### 👋 Parent Corner")
+    with st.expander("Settings", expanded=False):
+        demo_mode = st.checkbox(
+            "Demo Mode",
+            key="demo_mode",
+            help="Try a sample explanation, practice quiz, and worksheet without an API key.",
+        )
+        api_key = st.text_input(
+            "Google Gemini API Key",
+            key="api_key",
+            type="password",
+            help="Uses GEMINI_API_KEY from Streamlit secrets when available.",
+        )
+
+    st.markdown("#### Child profiles")
+    if st.sidebar.button(
+        "＋ Save current profile",
+        key="save_child_profile",
+        use_container_width=True,
+    ):
+        profile_name = st.session_state.child_name.strip()
+        if not profile_name:
+            st.sidebar.warning("Add a first name before saving this profile.")
+        else:
+            profile_key = profile_name.casefold()
+            st.session_state.child_profiles[profile_key] = {
+                "name": profile_name,
+                "grade": st.session_state.child_grade,
+                "interest": st.session_state.child_interest.strip(),
+            }
+            st.session_state.active_profile = profile_key
+            st.sidebar.success(f"Saved {profile_name}'s profile.")
+
+    if st.session_state.child_profiles:
+        for profile_index, profile_key in enumerate(
+            sorted(st.session_state.child_profiles)
+        ):
+            profile = st.session_state.child_profiles[profile_key]
+            if st.sidebar.button(
+                f"Use {profile['name']}",
+                key=f"use_child_profile_{profile_index}",
+                use_container_width=True,
+            ):
+                st.session_state.child_name = profile["name"]
+                st.session_state.child_grade = profile["grade"]
+                st.session_state.child_interest = profile["interest"]
+                st.session_state.active_profile = profile_key
+                st.session_state.lesson = None
+                st.session_state.quiz_feedback = {}
+                st.session_state.attempts = {}
+                st.session_state.alternate_explanations = {}
+                st.session_state.worksheet_html = None
+                for question_number in range(1, 4):
+                    st.session_state.pop(f"quiz_choice_{question_number}", None)
+                st.rerun()
+    else:
+        st.caption("Save a child profile for quick switching.")
+
+st.markdown(
+    '<h1 class="app-title">StudyPal</h1>',
+    unsafe_allow_html=True,
+)
+st.markdown(
+    '<p class="app-tagline">Your Kid-Friendly Homework &amp; Study Helper</p>',
+    unsafe_allow_html=True,
+)
+hero_art = make_svg_illustration(
+    demo_illustration_svg("StudyPal", "space", "StudyPal"),
+    "Colorful StudyPal stars and shapes",
+    "hero-art",
+)
+st.markdown(
+    '<div class="workbook-hero"><div class="workbook-hero-copy">'
+    '<span class="hero-kicker">A little help, a lot of learning.</span>'
+    "<strong>Turn homework into an adventure!</strong></div>"
+    f"{hero_art}</div>",
+    unsafe_allow_html=True,
+)
+if st.session_state.child_name.strip():
+    st.write(f"Hi, {st.session_state.child_name.strip()}! Let's learn together.")
+else:
+    st.write("Upload or type a homework problem to get started.")
+
+score_slot = st.empty()
+progress_slot = st.empty()
+champion_slot = st.empty()
+
+
+def render_scoreboard():
+    correct_answers = sum(
+        feedback == "correct"
+        for feedback in st.session_state.quiz_feedback.values()
+    )
+    score_slot.markdown(
+        f'<div class="score-summary">⭐ Stars Earned Today: '
+        f'{st.session_state.stars_earned_today}</div>',
+        unsafe_allow_html=True,
+    )
+    progress_slot.progress(
+        min(correct_answers / 3, 1.0),
+        text=f"This lesson: {correct_answers}/3 answers correct",
+    )
+    if correct_answers == 3:
+        champion_slot.markdown(
+            '<div class="champion-banner">🏆 Homework Champion! 🌟</div>',
+            unsafe_allow_html=True,
+        )
+    else:
+        champion_slot.empty()
+
+
+render_scoreboard()
+
+profile_columns = st.columns([1, 1, 1.35])
+with profile_columns[0]:
+    child_name = st.text_input(
+        "Child's First Name",
+        key="child_name",
+        placeholder="For example: Maya",
+    )
+with profile_columns[1]:
+    grade = st.selectbox(
+        "Grade Level",
+        [
+            "Kindergarten",
+            "1st Grade",
+            "2nd Grade",
+            "3rd Grade",
+            "4th Grade",
+            "5th Grade",
+        ],
+        key="child_grade",
+    )
+with profile_columns[2]:
+    interest = st.text_input(
+        "Favorite Interest",
+        key="child_interest",
+        placeholder="Space, dinosaurs, video games...",
+    )
+
+with st.form("explanation_form"):
+    st.markdown(
+        '<div class="privacy-tip-card"><strong>Privacy tip:</strong> Crop out '
+        "names and school details before uploading. Email addresses, phone "
+        "numbers, and street addresses are removed from typed homework before "
+        "it is sent.</div>",
+        unsafe_allow_html=True,
+    )
+    auto_crop_photo_header = st.checkbox(
+        "Auto-crop top 15% header of uploaded photos",
+        value=True,
+        key="auto_crop_photo_header",
+        help="Trims the top 15% of each uploaded photo before sending it to Gemini.",
+    )
+    uploaded_image = st.file_uploader(
+        "Upload a photo of the homework problem (optional)",
+        type=["jpg", "jpeg", "png", "webp"],
+    )
+    selected_subject = st.selectbox(
+        "Subject",
+        SUBJECTS,
+        key="lesson_subject",
+    )
+    problem = st.text_area(
+        "Or type the homework problem",
+        placeholder="For example: What is 8 + 5?",
+    )
+    if demo_mode and selected_subject == "Auto-Detect":
+        st.caption("Demo Mode uses a Math sample for Auto-Detect. Select a subject to preview another.")
+    submitted = st.form_submit_button("Explain It")
+
+if submitted:
+    if not demo_mode and not problem.strip() and uploaded_image is None:
+        st.error("Please type a problem or upload a photo to get started.")
+    elif (
+        not demo_mode
+        and problem.strip()
+        and not sanitize_personal_information(problem.strip())
+        and uploaded_image is None
+    ):
+        st.error(
+            "The typed text contained only private contact details, which were removed. "
+            "Please enter the homework without those details or upload a photo."
+        )
+    elif not demo_mode and not api_key.strip():
+        st.error("Add your Gemini API key, or turn on Demo Mode to try the sample.")
+    else:
+        st.session_state.lesson = None
+        st.session_state.quiz_feedback = {}
+        st.session_state.attempts = {}
+        st.session_state.alternate_explanations = {}
+        st.session_state.worksheet_html = None
+        for question_number in range(1, 4):
+            st.session_state.pop(f"quiz_choice_{question_number}", None)
+
+        child_interest = interest.strip()
+        if demo_mode:
+            lesson = demo_lesson_for_subject(
+                selected_subject,
+                grade,
+                child_interest,
+            )
+            st.session_state.lesson = lesson
+            record_homework_history(
+                lesson,
+                selected_subject,
+                grade,
+                child_interest,
+                child_name,
+            )
+        else:
+            safe_problem = sanitize_personal_information(problem.strip())
+            child_interest = sanitize_personal_information(child_interest)
+            homework_details = safe_problem or (
+                "Please read and solve the problem shown in the attached photo."
+            )
+            prompt = build_lesson_prompt(
+                grade,
+                child_interest,
+                homework_details,
+                selected_subject,
+            )
+            try:
+                contents = build_gemini_contents(
+                    prompt,
+                    uploaded_image,
+                    auto_crop_photo_header,
+                )
+            except ValueError as exc:
+                st.error(f"Gemini couldn't prepare the homework content: {exc}")
+            else:
+                try:
+                    client = genai.Client(api_key=api_key.strip())
+                    lesson, model_used = generate_parsed_lesson(
+                        client,
+                        contents,
+                        grade,
+                        selected_subject,
+                        child_interest,
+                    )
+                except errors.APIError as exc:
+                    st.error(f"Gemini couldn't create the lesson: {exc}")
+                except ValueError as exc:
+                    st.error(
+                        f"Gemini couldn't prepare a usable lesson after one retry. Please try again. ({exc})"
+                    )
+                else:
+                    if model_used in FALLBACK_MODEL_NAMES:
+                        st.info(
+                            f"The main Gemini model was busy or unavailable, so this explanation was created with {model_used}."
+                        )
+                    st.session_state.lesson = lesson
+                    record_homework_history(
+                        lesson,
+                        selected_subject,
+                        grade,
+                        child_interest,
+                        child_name,
+                    )
+
+if st.session_state.lesson:
+    lesson = st.session_state.lesson
+    st.markdown(
+        make_workbook_section_banner(
+            "Let's understand this together",
+            "Your illustrated lesson",
+            SUBJECT_BADGE_ICONS.get(lesson["subject"], "🌟"),
+            "lesson",
+        ),
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        make_subject_grade_badges(lesson["subject"], grade),
+        unsafe_allow_html=True,
+    )
+    with st.container(border=True, key="kid_explanation"):
+        st.markdown(lesson["explanation"])
+        st.markdown(
+            make_visual_diagram(lesson["visual_diagram"]),
+            unsafe_allow_html=True,
+        )
+    if lesson["home_activity"]:
+        st.markdown(
+            '<div class="home-activity"><strong>Try a safe home observation:</strong><br>'
+            f'{html.escape(lesson["home_activity"])}</div>',
+            unsafe_allow_html=True,
+        )
+    st.iframe(
+        read_aloud_component(lesson["explanation"], interest),
+        height=64,
+        alt="Read the explanation aloud",
+    )
+    with st.expander(
+        "![👨‍👩‍👧](https://fonts.gstatic.com/s/e/notoemoji/17.0/1f468_200d_1f469_200d_1f467/32.png) Parent Assist Tip",
+        expanded=False,
+    ):
+        st.markdown(
+            "1. Ask, “What do you notice first?” Then give your child time to think.\n"
+            "2. If they get stuck, ask, “What could you try next?” instead of giving the answer."
+        )
+
+    st.markdown(
+        make_workbook_section_banner(
+            "Quick Practice",
+            "Look, think, and try",
+            "🎨",
+            "practice",
+        ),
+        unsafe_allow_html=True,
+    )
+    st.write("Pick an answer for each question, then submit it to see how you did.")
+    for index, question in enumerate(lesson["questions"], start=1):
+        with st.container(border=True):
+            st.markdown(
+                make_workbook_section_banner(
+                    f"Question {index}",
+                    f"Practice step {index} of 3",
+                    "🌟",
+                    "practice",
+                ),
+                unsafe_allow_html=True,
+            )
+            st.markdown(
+                make_svg_illustration(
+                    question["illustration_svg"],
+                    f"Colorful visual for question {index}",
+                ),
+                unsafe_allow_html=True,
+            )
+            if question["format"] == "equation":
+                st.markdown(
+                    f'<div class="math-equation">{html.escape(question["question"])}</div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.write(question["question"])
+            with st.form(f"practice_form_{index}"):
+                selected_option = st.radio(
+                    "Choose one answer:",
+                    question["options"],
+                    index=None,
+                    key=f"quiz_choice_{index}",
+                )
+                checked = st.form_submit_button("Check My Answer")
+
+            if checked:
+                if selected_option is None:
+                    st.warning("Choose an answer first, then check it.")
+                elif selected_option == question["options"][question["correct_index"]]:
+                    if st.session_state.quiz_feedback.get(index) != "correct":
+                        st.session_state.quiz_feedback[index] = "correct"
+                        st.session_state.stars_earned_today += 1
+                        st.balloons()
+                        st.markdown(
+                            make_celebration_burst(lesson["celebration_emojis"]),
+                            unsafe_allow_html=True,
+                        )
+                else:
+                    if st.session_state.quiz_feedback.get(index) != "correct":
+                        st.session_state.quiz_feedback[index] = "try_again"
+                        attempts = dict(st.session_state.attempts)
+                        attempts[index] = attempts.get(index, 0) + 1
+                        st.session_state.attempts = attempts
+
+            feedback = st.session_state.quiz_feedback.get(index)
+            if feedback == "correct":
+                celebration_icons = " ".join(
+                    html.escape(emoji) for emoji in lesson["celebration_emojis"]
+                )
+                st.markdown(
+                    f'<div class="celebration"><span class="celebration-icons">'
+                    f'{celebration_icons}</span><br>Job Well Done!</div>',
+                    unsafe_allow_html=True,
+                )
+            elif feedback == "try_again":
+                attempt_number = min(st.session_state.attempts.get(index, 1), 3)
+                hint = question["hints"][attempt_number - 1]
+                eliminated_option = (
+                    question["options"][hint["eliminate_option_index"]]
+                    if attempt_number == 1
+                    else None
+                )
+                st.markdown(
+                    make_retry_feedback(
+                        hint["text"],
+                        attempt_number,
+                        eliminated_option,
+                    ),
+                    unsafe_allow_html=True,
+                )
+                st.iframe(
+                    read_aloud_component(
+                        hint["text"],
+                        interest.strip(),
+                        "Read Hint to Me",
+                    ),
+                    height=64,
+                    alt="Read the current practice hint aloud",
+                )
+                if st.button(
+                    "💡 Explain This Question Another Way",
+                    key=f"explain_question_another_way_{index}",
+                ):
+                    alternate_explanations = dict(
+                        st.session_state.alternate_explanations
+                    )
+                    alternate_explanations[index] = True
+                    st.session_state.alternate_explanations = alternate_explanations
+                if st.session_state.alternate_explanations.get(index):
+                    st.markdown(
+                        '<div class="alternate-explanation"><strong>Another way to think about it</strong><br>'
+                        f'{html.escape(question["another_way"])}</div>',
+                        unsafe_allow_html=True,
+                    )
+
+    st.markdown(
+        make_workbook_section_banner(
+            "Take-home workbook",
+            "Colorful practice pages",
+            "🖍️",
+            "worksheet",
+        ),
+        unsafe_allow_html=True,
+    )
+    print_version = st.selectbox(
+        "Print Version",
+        PRINT_VERSION_OPTIONS,
+        key="worksheet_print_version",
+    )
+    safe_worksheet_interest = sanitize_personal_information(interest.strip())
+    st.session_state.worksheet_html = make_worksheet(
+        lesson["worksheet_problems"],
+        grade,
+        safe_worksheet_interest,
+        child_name,
+        lesson["subject"],
+        lesson.get("homework_analysis"),
+        lesson["parent_cheat_sheet"],
+        print_version,
+        main_illustration_svg=lesson["visual_diagram"]["illustration_svg"],
+    )
+
+    with st.expander("Preview Printable Worksheet", expanded=False):
+        st.components.v1.html(
+            st.session_state.worksheet_html,
+            height=720,
+            scrolling=True,
+        )
+
+    st.download_button(
+        "📄 Download Printable Worksheet",
+        data=st.session_state.worksheet_html,
+        file_name="studypal_worksheet.html",
+        mime="text/html",
+    )
+
+render_scoreboard()
+
+with st.sidebar:
+    with st.expander("How StudyPal Works (3 Easy Steps)", expanded=False):
+        st.markdown(
+            "1. **Bring the homework:** choose a grade and subject, then type the "
+            "problem or upload a photo.\n"
+            "2. **Learn together:** StudyPal explains it in kid-friendly steps "
+            "with a colorful visual.\n"
+            "3. **Practice and celebrate:** try the questions, use hints, earn "
+            "stars, and print a worksheet."
+        )
+        st.caption("Demo Mode lets you explore the app before adding an API key.")
+
+    practiced_subjects = st.session_state.subjects_practiced
+    subjects_label = (
+        " · ".join(html.escape(subject) for subject in practiced_subjects)
+        if practiced_subjects
+        else "No subjects yet"
+    )
+    st.markdown(
+        '<div class="sidebar-snapshot">'
+        '<div class="sidebar-snapshot-title">Today\'s Study Snapshot</div>'
+        '<div class="sidebar-snapshot-grid">'
+        '<div class="sidebar-snapshot-stat"><span>Problems Completed</span>'
+        f'<strong>{st.session_state.problems_completed}</strong></div>'
+        '<div class="sidebar-snapshot-stat"><span>Stars Earned</span>'
+        f'<strong>{st.session_state.stars_earned_today}</strong></div>'
+        '<div class="sidebar-snapshot-subjects"><strong>Subjects Practiced</strong><br>'
+        f'{subjects_label}</div></div></div>',
+        unsafe_allow_html=True,
+    )
+    st.caption("Problems Completed counts homework problems explained today.")
+
+    st.markdown("#### Recent Homework History")
+    if st.session_state.homework_history:
+        for history_entry in st.session_state.homework_history:
+            skill_label = history_entry["core_skill"]
+            if len(skill_label) > 48:
+                skill_label = f"{skill_label[:45].rstrip()}..."
+            button_label = (
+                f"↻ {html.escape(history_entry['subject'])}: "
+                f"{html.escape(skill_label)}"
+            )
+            if st.button(
+                button_label,
+                key=f"load_homework_{history_entry['id']}",
+                use_container_width=True,
+            ):
+                st.session_state.pending_homework_history_id = history_entry["id"]
+                st.rerun()
+            st.caption(
+                f"{history_entry['grade']} · {history_entry['created_at']}"
+            )
+    else:
+        st.caption("Your recent lessons will appear here.")
+
+    st.markdown(
+        '<div class="sidebar-privacy-card"><strong>🔒 Kid-Safe Privacy</strong>'
+        '<p>Crop names and school details from photos. Typed contact details are '
+        'filtered before AI requests. Recent lesson history stays in this session.</p></div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        '<div class="sidebar-about-card"><strong>About StudyPal</strong><br>'
+        'Friendly homework help for elementary learners and the grown-ups who '
+        'support them.</div>',
+        unsafe_allow_html=True,
+    )
