@@ -145,6 +145,9 @@ SVG_TRANSFORM_PATTERN = re.compile(
     r"(?:\s+(?:matrix|translate|scale|rotate|skewX|skewY)"
     r"\([-+0-9.eE,\s]+\))*\Z"
 )
+SIMPLE_MATH_EQUATION_PATTERN = re.compile(
+    r"\s*(\d{1,3})\s*([+-])\s*(\d{1,3})\s*=\s*(?:\?+|_+|\.{2,}|□)\s*"
+)
 
 
 def sanitize_personal_information(text):
@@ -2039,6 +2042,224 @@ def demo_illustration_svg(subject, interest, caption, variation=0):
     return sanitize_svg(svg_markup)
 
 
+def make_grouped_dot_math_svg(question_text):
+    if not isinstance(question_text, str):
+        return None
+
+    match = SIMPLE_MATH_EQUATION_PATTERN.fullmatch(question_text)
+    if match is None:
+        return None
+
+    left_count, operator, right_count = match.groups()
+    left_count = int(left_count)
+    right_count = int(right_count)
+    root = ET.Element(
+        "svg",
+        {"viewBox": "0 0 320 180", "width": "320", "height": "180"},
+    )
+    ET.SubElement(root, "title").text = (
+        f"Grouped dots for {left_count} {operator} {right_count}"
+    )
+    ET.SubElement(
+        root,
+        "rect",
+        {
+            "x": "3",
+            "y": "3",
+            "width": "314",
+            "height": "174",
+            "rx": "18",
+            "fill": "#F8FAFC",
+            "stroke": "#0284C7",
+            "stroke-width": "3",
+        },
+    )
+
+    def add_group(count, x, y, width, height, color, cross_count=0):
+        if count <= 20:
+            columns = min(12, max(1, int(width // 14)))
+            rows = (count + columns - 1) // columns
+            if not rows:
+                return
+            cell_x = min(14, width / columns)
+            cell_y = min(14, height / rows)
+            radius = min(5, cell_x * 0.32, cell_y * 0.32)
+            for index in range(count):
+                row = index // columns
+                column = index % columns
+                row_count = min(columns, count - row * columns)
+                center_x = x + (width - (row_count - 1) * cell_x) / 2
+                center_y = y + (height - (rows - 1) * cell_y) / 2
+                cx = center_x + column * cell_x
+                cy = center_y + row * cell_y
+                crossed_out = index >= count - cross_count
+                ET.SubElement(
+                    root,
+                    "circle",
+                    {
+                        "cx": f"{cx:.1f}",
+                        "cy": f"{cy:.1f}",
+                        "r": f"{radius:.1f}",
+                        "fill": "#FECDD3" if crossed_out else color,
+                        "stroke": "#BE123C" if crossed_out else "#0F172A",
+                        "stroke-width": "1.5",
+                    },
+                )
+                if crossed_out:
+                    mark_size = radius * 0.75
+                    for x1, y1, x2, y2 in (
+                        (cx - mark_size, cy - mark_size, cx + mark_size, cy + mark_size),
+                        (cx - mark_size, cy + mark_size, cx + mark_size, cy - mark_size),
+                    ):
+                        ET.SubElement(
+                            root,
+                            "line",
+                            {
+                                "x1": f"{x1:.1f}",
+                                "y1": f"{y1:.1f}",
+                                "x2": f"{x2:.1f}",
+                                "y2": f"{y2:.1f}",
+                                "stroke": "#BE123C",
+                                "stroke-width": "1.5",
+                            },
+                        )
+            return
+
+        font_size = 3
+        columns = max(1, int(width / (font_size * 0.8)))
+        for candidate_size in (10, 9, 8, 7, 6, 5, 4, 3):
+            candidate_columns = max(1, int(width / (candidate_size * 0.8)))
+            candidate_rows = (count + candidate_columns - 1) // candidate_columns
+            if candidate_rows * candidate_size * 1.1 <= height:
+                font_size = candidate_size
+                columns = candidate_columns
+                break
+
+        symbols = []
+        for index in range(count):
+            symbols.append("×" if index >= count - cross_count else "●")
+        rows = (count + columns - 1) // columns
+        row_step = font_size * 1.1
+        first_baseline = y + (height - rows * row_step) / 2 + font_size
+        for row in range(rows):
+            row_symbols = "".join(symbols[row * columns : (row + 1) * columns])
+            row_color = "#BE123C" if "×" in row_symbols else color
+            ET.SubElement(
+                root,
+                "text",
+                {
+                    "x": f"{x + width / 2:.1f}",
+                    "y": f"{first_baseline + row * row_step:.1f}",
+                    "text-anchor": "middle",
+                    "fill": row_color,
+                    "font-size": f"{font_size:.1f}",
+                },
+            ).text = row_symbols
+
+    def add_panel(x, label, fill):
+        ET.SubElement(
+            root,
+            "rect",
+            {
+                "x": str(x),
+                "y": "34",
+                "width": "138",
+                "height": "128",
+                "rx": "14",
+                "fill": fill,
+                "stroke": "#0F172A",
+                "stroke-width": "2",
+            },
+        )
+        ET.SubElement(
+            root,
+            "text",
+            {
+                "x": str(x + 69),
+                "y": "53",
+                "text-anchor": "middle",
+                "fill": "#0F172A",
+                "font-size": "12",
+                "font-weight": "bold",
+            },
+        ).text = label
+
+    if operator == "+":
+        add_panel(8, f"Group of {left_count}", "#EFF6FF")
+        add_panel(174, f"Group of {right_count}", "#F0FDFA")
+        ET.SubElement(
+            root,
+            "text",
+            {
+                "x": "160",
+                "y": "108",
+                "text-anchor": "middle",
+                "fill": "#0F172A",
+                "font-size": "24",
+                "font-weight": "bold",
+            },
+        ).text = "+"
+        add_group(left_count, 18, 60, 118, 90, "#4F46E5")
+        add_group(right_count, 184, 60, 118, 90, "#0891B2")
+    elif right_count <= left_count:
+        ET.SubElement(
+            root,
+            "rect",
+            {
+                "x": "12",
+                "y": "34",
+                "width": "296",
+                "height": "128",
+                "rx": "14",
+                "fill": "#EFF6FF",
+                "stroke": "#0F172A",
+                "stroke-width": "2",
+            },
+        )
+        ET.SubElement(
+            root,
+            "text",
+            {
+                "x": "160",
+                "y": "53",
+                "text-anchor": "middle",
+                "fill": "#0F172A",
+                "font-size": "12",
+                "font-weight": "bold",
+            },
+        ).text = f"Start {left_count}; cross out {right_count}"
+        add_group(
+            left_count,
+            24,
+            60,
+            272,
+            90,
+            "#4F46E5",
+            cross_count=right_count,
+        )
+    else:
+        add_panel(8, f"Start with {left_count}", "#EFF6FF")
+        add_panel(174, f"Take away {right_count}", "#FFF1F2")
+        ET.SubElement(
+            root,
+            "text",
+            {
+                "x": "160",
+                "y": "108",
+                "text-anchor": "middle",
+                "fill": "#0F172A",
+                "font-size": "24",
+                "font-weight": "bold",
+            },
+        ).text = "−"
+        add_group(left_count, 18, 60, 118, 90, "#4F46E5")
+        add_group(right_count, 184, 60, 118, 90, "#BE123C")
+
+    return sanitize_svg(
+        ET.tostring(root, encoding="unicode", short_empty_elements=True)
+    )
+
+
 def demo_question_guidance(question, grade, interest, subject):
     theme = demo_interest_word(interest)
     question_text = question["question"].casefold()
@@ -2458,9 +2679,14 @@ def make_worksheet(
             if "equation" in problem["format"].casefold()
             else "problem-prompt"
         )
+        problem_illustration_svg = (
+            make_grouped_dot_math_svg(problem["question"])
+            if subject == "Math"
+            else None
+        ) or problem["illustration_svg"]
         problem_items.append(
             "<li class='worksheet-problem'>"
-            f"<div class='problem-art'>{sanitize_svg(problem['illustration_svg'])}</div>"
+            f"<div class='problem-art'>{sanitize_svg(problem_illustration_svg)}</div>"
             "<div class='problem-content'>"
             f"<div class='{question_class}'>{html.escape(problem['question'])}</div>"
             "<div class='answer-box'><strong>Show your thinking</strong>"
@@ -3621,7 +3847,12 @@ if st.session_state.lesson:
             )
             st.markdown(
                 make_svg_illustration(
-                    question["illustration_svg"],
+                    (
+                        make_grouped_dot_math_svg(question["question"])
+                        if lesson["subject"] == "Math"
+                        else None
+                    )
+                    or question["illustration_svg"],
                     f"Colorful visual for question {index}",
                 ),
                 unsafe_allow_html=True,
